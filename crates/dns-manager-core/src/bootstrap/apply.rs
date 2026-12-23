@@ -143,6 +143,7 @@ async fn execute(host: &Host, change: &Change) -> Result<()> {
             mode,
         } => {
             let (dir, name) = parent(host, *path)?;
+            dir.clear_staging(&name, owner.uid)?;
             let staged = dir.stage(name, contents.as_bytes(), meta(owner, *mode))?;
             staged.create()
         }

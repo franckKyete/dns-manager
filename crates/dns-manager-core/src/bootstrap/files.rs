@@ -17,9 +17,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DaemonError, ErrorCode, Result};
 
-/// The daemon's own directories are two levels deep.
-const MAX_DEPTH: usize = 8;
-
 /// Owner and permissions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Meta {
@@ -172,13 +169,15 @@ impl Dir {
         meta: Meta,
     ) -> Result<Staged<'_>> {
         let name = name.as_ref();
-        let mut temporary = OsString::from(".");
-        temporary.push(name);
-        temporary.push(".dns-manager-new");
-        // Left behind by an interrupted run.
-        self.remove_file(&temporary)?;
-
+        let temporary = temporary_name(name);
         let path = self.path.join(&temporary);
+        // Left behind by an interrupted run.
+        match sys::unlinkat(&self.fd, &temporary, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(Errno::ISDIR) => return Err(unsafe_path(&path, "is a directory")),
+            Err(error) => return Err(failed("remove", &path, error)),
+        }
+
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let fd = sys::openat(&self.fd, &temporary, flags, Mode::RUSR | Mode::WUSR)
             .map_err(|error| failed("create", &path, error))?;
@@ -239,26 +238,107 @@ impl Dir {
     /// Deletes everything in here that belongs to `uid`, except directories that hold files of
     /// someone else.
     pub fn remove_owned(&self, uid: u32) -> Result<()> {
-        self.remove_owned_below(uid, MAX_DEPTH)
+        for name in self.unlink_owned(uid)? {
+            self.remove_tree(&name, uid)?;
+        }
+        self.sync()
     }
 
-    fn remove_owned_below(&self, uid: u32, depth: usize) -> Result<()> {
+    /// Removes whatever `uid` put where [`stage`](Self::stage) writes its temporary file.
+    pub fn clear_staging(&self, name: impl AsRef<OsStr>, uid: u32) -> Result<()> {
+        let temporary = temporary_name(name.as_ref());
+        match sys::statat(&self.fd, &temporary, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat)
+                if stat.st_uid == uid
+                    && FileType::from_raw_mode(stat.st_mode) == FileType::Directory =>
+            {
+                self.remove_tree(&temporary, uid)
+            }
+            // `stage` replaces everything else.
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes a directory with everything in it that belongs to `uid`.
+    ///
+    /// The owner decides how deep it is nested, so this neither recurses nor keeps a descriptor
+    /// per level. It climbs back through `..`, and stops if that is not where it came from.
+    fn remove_tree(&self, name: &OsStr, uid: u32) -> Result<()> {
+        struct Level {
+            /// Of the directory above, and the name in it.
+            parent: (u64, u64),
+            name: OsString,
+            subdirectories: Vec<OsString>,
+        }
+
+        let failed = |error| failed("empty", &self.path, error);
+        let descend = |from: &Self, name: OsString| -> Result<Option<(Self, Level)>> {
+            let Some(mut dir) = from.open_dir(&name)? else {
+                return Ok(None);
+            };
+            // The full path of a deep directory would be too long to be of use.
+            dir.path.clone_from(&self.path);
+            let level = Level {
+                parent: from.id()?,
+                name,
+                subdirectories: dir.unlink_owned(uid)?,
+            };
+            Ok(Some((dir, level)))
+        };
+
+        let Some((mut current, top)) = descend(self, name.to_owned())? else {
+            return Ok(());
+        };
+        let mut levels = vec![top];
+        while let Some(level) = levels.last_mut() {
+            if let Some(name) = level.subdirectories.pop() {
+                if let Some((dir, level)) = descend(&current, name)? {
+                    current = dir;
+                    levels.push(level);
+                }
+                continue;
+            }
+            let above = Self {
+                fd: sys::openat(&current.fd, "..", directory_flags(), Mode::empty())
+                    .map_err(failed)?,
+                path: self.path.clone(),
+            };
+            if above.id()? != level.parent {
+                return Err(unsafe_path(
+                    &self.path,
+                    "holds directories that are being moved",
+                ));
+            }
+            match sys::unlinkat(&above.fd, &level.name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST) => {}
+                Err(error) => return Err(failed(error)),
+            }
+            current = above;
+            levels.pop();
+        }
+        Ok(())
+    }
+
+    /// Deletes the files that belong to `uid`, and returns the names of its directories.
+    fn unlink_owned(&self, uid: u32) -> Result<Vec<OsString>> {
+        let mut directories = Vec::new();
         for (name, owner) in self.entries()? {
             if owner != uid {
                 continue;
             }
             match sys::unlinkat(&self.fd, &name, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => {}
-                Err(Errno::ISDIR) if depth > 0 => {
-                    if let Some(dir) = self.open_dir(&name)? {
-                        dir.remove_owned_below(uid, depth - 1)?;
-                    }
-                    self.remove_dir_if_empty(&name)?;
-                }
+                Err(Errno::ISDIR) => directories.push(name),
                 Err(error) => return Err(failed("remove", &self.path.join(name), error)),
             }
         }
-        self.sync()
+        Ok(directories)
+    }
+
+    /// Device and inode, which tell directories apart.
+    fn id(&self) -> Result<(u64, u64)> {
+        let stat = sys::fstat(&self.fd).map_err(|error| failed("inspect", &self.path, error))?;
+        Ok((stat.st_dev, stat.st_ino))
     }
 
     fn sync(&self) -> Result<()> {
@@ -318,6 +398,14 @@ impl Drop for Staged<'_> {
             let _ = self.dir.remove_file(&self.temporary);
         }
     }
+}
+
+/// The name under which [`Dir::stage`] writes. An interrupted run leaves it behind.
+pub(super) fn temporary_name(name: &OsStr) -> OsString {
+    let mut temporary = OsString::from(".");
+    temporary.push(name);
+    temporary.push(".dns-manager-new");
+    temporary
 }
 
 fn directory_flags() -> OFlags {
@@ -466,6 +554,44 @@ mod tests {
         let (_root, dir) = temporary();
         sys::mknodat(&dir.fd, "fifo", FileType::Fifo, Mode::RUSR, 0).unwrap();
         assert!(dir.read("fifo").unwrap_err().message.contains("regular"));
+    }
+
+    /// Returns the names from the outside in. Their path is too long for the kernel.
+    fn nest(dir: &Dir, depth: usize) -> String {
+        let name = "d".repeat(100);
+        let mut inner = dir.make_dir(&name, me(0o755)).unwrap();
+        for _ in 1..depth {
+            inner = inner.make_dir(&name, me(0o755)).unwrap();
+            inner
+                .stage("file", b"", me(0o644))
+                .unwrap()
+                .create()
+                .unwrap();
+            inner.path = dir.path.clone();
+        }
+        name
+    }
+
+    #[test]
+    fn nesting_deeper_than_any_limit_is_removed() {
+        let (_root, dir) = temporary();
+        nest(&dir, 1500);
+        dir.make_dir("sibling", me(0o755)).unwrap();
+        dir.remove_owned(me(0).uid).unwrap();
+        assert_eq!(dir.entries().unwrap(), []);
+    }
+
+    #[test]
+    fn a_directory_in_place_of_the_temporary_file_is_named_or_cleared() {
+        let (_root, dir) = temporary();
+        let blocking = dir.make_dir(".a.dns-manager-new", me(0o755)).unwrap();
+        nest(&blocking, 3);
+        dir.clear_staging("a", me(0).uid + 1).unwrap();
+        let error = dir.stage("a", b"", me(0o644)).unwrap_err();
+        assert!(error.message.contains(".a.dns-manager-new"), "{error}");
+        assert!(error.hint.is_some());
+        dir.clear_staging("a", me(0).uid).unwrap();
+        dir.stage("a", b"", me(0o644)).unwrap().create().unwrap();
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fmt;
 
 use super::apply::changed_meanwhile;
 use super::dnsmasq_conf::without_managed_lines;
-use super::files::{Dir, Meta};
+use super::files::{Dir, Meta, temporary_name};
 use super::inspect::ConfFile;
 use super::manifest::{AppendLine, Entry, Manifest, Record};
 use super::{Host, Target, sha256_hex, unified_diff};
@@ -29,6 +29,10 @@ pub enum Undo {
         /// Whether this is the file as it was before the bootstrap. Otherwise the administrator
         /// edited it since, and only the lines of dns-manager are removed.
         original: bool,
+    },
+    /// Deletes the unfinished new version of a file, which an interrupted run left next to it.
+    RemoveUnfinished {
+        path: Target,
     },
     /// Deletes everything in the directory that belongs to the daemon.
     ClearDir {
@@ -89,6 +93,9 @@ impl fmt::Display for Undo {
             Self::RestoreFile { path, .. } => {
                 write!(f, "remove the lines of dns-manager from {path}")
             }
+            Self::RemoveUnfinished { path } => {
+                write!(f, "remove the unfinished copy of {path} next to it")
+            }
             Self::ClearDir { path, entries, .. } => {
                 write!(f, "delete the daemon's files in {path}:")?;
                 for name in entries {
@@ -139,6 +146,13 @@ pub async fn plan(host: &Host) -> Result<TeardownPlan> {
 
     let mut files = Vec::new();
     plan.restore_conf(host, record.as_ref(), manifest.append(), &mut files)?;
+    if let Some((dir, name)) = Dir::parent_of(&host.path(Target::DnsmasqConf))?
+        && dir.contains(temporary_name(&name))?
+    {
+        files.push(Undo::RemoveUnfinished {
+            path: Target::DnsmasqConf,
+        });
+    }
     plan.clear_managed_dir(host, &manifest, &mut files)?;
     if manifest.created_dir(Target::DropInParent) {
         files.push(Undo::RemoveDir {
@@ -386,6 +400,11 @@ async fn execute(host: &Host, step: &Undo) -> Result<()> {
             match after {
                 Some(after) => dir.stage(&name, after, meta)?.replace()?,
                 None => dir.remove_file(&name)?,
+            }
+        }
+        Undo::RemoveUnfinished { path } => {
+            if let Some((dir, name)) = parent(*path)? {
+                dir.remove_file(temporary_name(&name))?;
             }
         }
         Undo::ClearDir { path, owner, .. } => {

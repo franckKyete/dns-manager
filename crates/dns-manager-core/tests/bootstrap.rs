@@ -262,6 +262,7 @@ async fn teardown_restores_every_byte_and_is_a_no_op_afterwards() {
         // The daemon has worked since.
         fixture.write(DROP_IN, "address=/myapp.test/192.0.2.1\n");
         fixture.write("etc/dnsmasq.d/dns-manager/.prev/dns-manager.conf", "x");
+        fixture.write("etc/dnsmasq.d/dns-manager/.unproven", "");
         fixture.write("etc/dnsmasq.d/dns-manager/.staging/dns-manager.conf.1", "");
 
         let plan = fixture.teardown().await;
@@ -581,6 +582,40 @@ async fn links_in_the_managed_directory_are_not_followed() {
     assert_eq!(fixture.read("srv/precious"), "x");
     let left = fs::read_dir(fixture.path("etc/dnsmasq.d/dns-manager")).unwrap();
     assert_eq!(left.count(), 0);
+}
+
+#[tokio::test]
+async fn planted_directories_stop_neither_bootstrap_nor_teardown() {
+    let fixture = Fixture::stopped();
+    let before = fixture.tree();
+    let deep = "x/".repeat(40);
+    let managed_dir = "etc/dnsmasq.d/dns-manager";
+    fixture.bootstrap().await.unwrap();
+    fs::remove_file(fixture.path(DROP_IN)).unwrap();
+    fixture.write(&format!("{DROP_IN}.d/{deep}file"), "");
+    let temporary = format!("{managed_dir}/.dns-manager.conf.dns-manager-new");
+    fixture.write(&format!("{temporary}/{deep}file"), "");
+    fixture.bootstrap().await.unwrap();
+    assert!(fixture.read(DROP_IN).contains("bind-dynamic"));
+    assert!(!fixture.path(&temporary).exists());
+    fixture.teardown().await;
+    assert_eq!(fixture.tree(), before);
+}
+
+#[tokio::test]
+async fn teardown_removes_what_a_killed_run_left_behind() {
+    let fixture = Fixture::stopped();
+    let before = fixture.tree();
+    fixture.bootstrap().await.unwrap();
+    // As if the process had been killed while it checked the new configuration.
+    fixture.write(CONF, ORIGINAL);
+    fixture.write("etc/.dnsmasq.conf.dns-manager-new", ORIGINAL);
+    fixture.write(
+        "var/lib/dns-manager/bootstrap/.manifest.json.dns-manager-new",
+        "{",
+    );
+    fixture.teardown().await;
+    assert_eq!(fixture.tree(), before);
 }
 
 #[tokio::test]

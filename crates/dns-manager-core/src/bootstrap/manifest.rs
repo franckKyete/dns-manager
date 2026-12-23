@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::files::{Dir, Meta};
+use super::files::{Dir, Meta, temporary_name};
 use super::{Target, sha256_hex};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::paths::Paths;
@@ -271,6 +271,7 @@ impl Record {
             }
         }
         self.dir.remove_file(FILE)?;
+        self.dir.remove_file(temporary_name(FILE.as_ref()))?;
         match Dir::parent_of(&paths.bootstrap_dir)? {
             Some((state_dir, name)) => state_dir.remove_dir_if_empty(name),
             None => Ok(()),
