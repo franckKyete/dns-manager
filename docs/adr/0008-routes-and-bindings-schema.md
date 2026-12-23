@@ -21,10 +21,11 @@ ADR-0002 fixes the state file's format and ADR-0005 fixes hostname identity and 
 10. **Reserved Hosts.** `ca.<zone>` and `status.<zone>` are computed, never stored in `routes`. Registering one fails with the new code `name-reserved` (exit category 3), with no admin override, even if the status page is disabled.
 11. **Port allocations.** Keyed by port, each stores `owner`, `created_at`, and optional `hostname` and `route_id`. `route_id` is set once a route uses the port; removing that route releases it.
 12. **Evolution.** Optional fields with safe defaults do not change `schema_version`, and a daemon preserves unknown fields when it rewrites the file. Changing the meaning or shape of existing data, or adding a binding type, raises the version.
+13. **Zones.** `zones` holds only zones an admin added at runtime. Zones declared in `config.toml` are never copied into it. The managed zones are the union of both. If a zone is in both, the `config.toml` entry applies and the stored one stays dormant. Removing a zone declared in `config.toml` through the CLI is refused, with a hint to edit the file.
 
 ## Example
 
-Other top-level fields are unchanged.
+Other top-level fields are unchanged. Here `myapp.test` was added at runtime.
 
 ```json
 {

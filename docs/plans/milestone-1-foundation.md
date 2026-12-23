@@ -1,0 +1,683 @@
+# dns-manager — Milestone 1 (Foundation) Implementation Plan
+
+Status: ready for implementation
+Scope source: `docs/draft/Local Names Daemon - Software Specification.md` §13, §7.3–7.4, §7.9, §7.11–7.13, §7.15
+Architecture source: `docs/draft/Local Names Daemon - Architecture and Inner Workings.md` §4–§9, §14
+Decisions: ADR-0001 … ADR-0009 (`docs/adr/`). An ADR wins wherever this plan differs.
+
+---
+
+## 0. Locked decisions for this milestone
+
+Carried from the wayfinder effort:
+
+- Rust, tokio, rtnetlink, zbus; single static binary; unprivileged `dns-manager` user with a narrow polkit rule (ADR-0001).
+- Pretty-printed JSON `state.json`, full atomic durability sequence, 5 rolling backups, corruption fallback (ADR-0002).
+- UDS HTTP/1.1 + SSE under `/v1/`, `SO_PEERCRED` identity, two-tier RBAC (ADR-0003).
+- Netlink interface classification plus 4-tier address priority, 2 s quiet window, 5 s min-apply interval, logind resume, 30 s safety poll (ADR-0004).
+- Uniform JSON envelope, stable kebab-case error codes, seven exit categories (ADR-0005).
+- Config at `/etc/dns-manager/config.toml`; dual MIT OR Apache-2.0; no auto-enabled services (ADR-0006).
+
+Resolved while drafting this plan (all four recommended options accepted):
+
+1. **Control slice pulled forward.** M1 builds the Unix-socket server with `/v1/status`, `/v1/doctor`, `/v1/reload`, `/v1/version` and the matching CLI commands, using the ADR-0005 envelope and exit codes.
+2. **Poll-only network watcher.** M1 uses a one-shot rtnetlink snapshot at startup, after each audit, and on a 30 s safety poll. Debounce, `AddressChanged`, and min-apply gating are implemented now; M3 replaces the poll with subscriptions.
+3. **dnsmasq drop-in lives in a dedicated `/etc` directory** owned by the daemon, with exactly one narrow `ReadWritePaths` in the unit. Recorded in ADR-0001.
+4. **Bootstrap inspects Caddy but writes nothing.** The Caddy import line and sites directory arrive with the proxy manager in M2; bootstrap stays idempotent across that change.
+
+---
+
+## 1. Scope
+
+### Delivers
+
+- Cargo workspace, toolchain pin, lint/format/CI baseline, `dns-manager` binary.
+- Domain model, `Paths`, TOML configuration with validation and SIGHUP reload.
+- State store with **node identity and route `owner_node` present from the first schema**, per MM-1.
+- Exclusive instance lock, crash-safe writes, backup recovery, migration hooks.
+- Structured logging, in-process event bus, published status read-model.
+- One-shot network snapshot, interface classifier, pure address selector.
+- systemd service supervisor over zbus/polkit, plus the unit file and polkit rule checked in.
+- dnsmasq manager: render → validate → swap → apply → verify → rollback.
+- Reconciler framework: single writer, revisions, coalescing, per-subsystem backoff, 60 s audit.
+- Minimal control server and CLI: `status`, `doctor`, `reload`, `version`, `completions`, plus the `daemon` entry point.
+- `bootstrap` / `teardown` with inspect → plan → diff → backup → apply → manifest.
+- Doctor checks for packages, units, port 53, drop-in hash, DNS answers, state, config, address stability.
+- Unit, golden, fake-driven and root-gated integration tests.
+
+### Defers
+
+| Work | Milestone |
+|---|---|
+| Live netlink subscriptions, logind resume, NetworkManager events | M3 |
+| Caddy proxy manager, route registry/API, coalesced route bursts, synchronous registration, port allocator | M2 |
+| Offline-mode behaviour beyond loopback selection, host resolver integration, health probes, leases, GC, service watching | M3 |
+| Stable scripting surface beyond the M1 commands, bindings, hooks, SSE stream | M4 |
+| TLS modes, CA export helper, trust tooling, `ca.<zone>`, QR, status page, firewall helper, PKGBUILD, man pages | M5 |
+| Peer group | M6 |
+
+### Caddy reload correction (carry forward)
+
+On stock Arch the daemon cannot reach `/run/caddy/admin.socket` (0750 `caddy:caddy`, mode 0200), so `POST /load` is not the v1 apply path. M1 therefore defines the supervisor around `org.freedesktop.systemd1.Manager.ReloadOrRestartUnit("caddy.service", "replace")`. M2 consumes this interface. See ADR-0007.
+
+---
+
+## 2. Crate and module layout
+
+```
+Cargo.toml                       # workspace, resolver 3, edition 2024
+rust-toolchain.toml              # stable channel
+rustfmt.toml
+clippy.toml
+.gitignore
+crates/
+  dns-manager-core/              # library; no terminal output, no clap
+    src/lib.rs
+    src/error.rs
+    src/ids.rs
+    src/paths.rs
+    src/time.rs
+    src/config/{mod,model,load,validate}.rs
+    src/domain/{mod,zone,route,binding,node,upstream,hostname,slug}.rs
+    src/state/{mod,model,store,migrate,lock}.rs
+    src/net/{mod,snapshot,classify,selector}.rs
+    src/dns/{mod,render,validate,apply,verify}.rs
+    src/service/{mod,traits,systemd,units}.rs
+    src/reconcile/{mod,scheduler,pipeline,applied,backoff,audit}.rs
+    src/events/{mod,bus,types}.rs
+    src/diagnostics/{mod,status,doctor,port_owner}.rs
+    src/bootstrap/{mod,inspect,plan,apply,manifest,teardown}.rs
+  dns-manager/                   # binary: `dns-manager`
+    src/main.rs
+    src/cli/{mod,args,output}.rs
+    src/cli/commands/{status,doctor,reload,version,completions,bootstrap,teardown,daemon}.rs
+    src/daemon/{mod,runtime,signals,notify}.rs
+```
+
+- `dns-manager-core` holds every rule that must be testable without a terminal, a socket, or root.
+- `dns-manager` owns argument parsing, human rendering, and process lifecycle.
+- `crates/dns-manager-ca-export` is added in M5; keeping the root helper a separate crate is the point of the privilege split.
+- Golden fixtures: `crates/dns-manager-core/tests/golden/`.
+- Packaging seed (not installed until M5): `packaging/{dns-manager.service,dns-manager.conf,50-dns-manager.rules,config.toml}`.
+
+CI runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo build --locked`.
+
+---
+
+## 3. Dependencies
+
+| Concern | Crates | Notes |
+|---|---|---|
+| Runtime | `tokio` (rt-multi-thread, macros, signal, sync, time, net, process) | one runtime, current-thread for tests |
+| Serialization | `serde`, `serde_json`, `toml`, `humantime-serde` | durations as `"2s"` in config |
+| CLI | `clap` (derive), `tracing-subscriber` (env-filter) | completions via `clap_complete` |
+| Errors | `thiserror` | no `anyhow` below the binary boundary |
+| Logging | `tracing` | stderr is journal-native; no journald crate |
+| Identity | `uuid` (v4, serde), `time` (RFC3339 serde) | node id, route ids, timestamps |
+| Hashing | `sha2`, `hex` | artifact hashes; CA fingerprints in M5 |
+| Network facts | `rtnetlink`, `netlink-packet-route`, `futures` | one-shot dump in M1 |
+| systemd | `zbus` (system bus, async) | job tracking |
+| DNS verification | `hickory-resolver` | explicit `127.0.0.1:53`, `use_hosts_file = false` |
+| Control server | `axum`, `hyper`, `tokio-util` | `CancellationToken` for shutdown |
+| OS primitives | `rustix` (flock, fsync, uid/gid), `globset` | no direct `libc` use |
+| Notify | `sd-notify` | READY / RELOADING / STOPPING |
+| Dev | `insta`, `proptest`, `tempfile`, `assert_cmd`, `predicates`, `tokio-test` | snapshot + property tests |
+
+`Cargo.lock` is committed so the M5 PKGBUILD can build `--locked`.
+
+Deliberately absent in M1: `notify` (inotify arrives with path bindings in M3/M4), any HTTP client (the Caddy admin path is M2+), any firewall crate.
+
+---
+
+## 4. Paths and state model
+
+### 4.1 Paths
+
+```rust
+pub struct Paths {
+    pub state_dir: PathBuf,        // /var/lib/dns-manager         (0751 dns-manager:dns-manager)
+    pub runtime_dir: PathBuf,      // /run/dns-manager             (0750)
+    pub config_file: PathBuf,      // /etc/dns-manager/config.toml
+    pub control_socket: PathBuf,   // /run/dns-manager/control.sock (0660)
+    pub lock_file: PathBuf,        // /run/dns-manager/daemon.lock
+    pub dnsmasq_dir: PathBuf,      // /etc/dnsmasq.d/dns-manager    (0755)
+    pub public_dir: PathBuf,       // /var/lib/dns-manager/public   (0755, M5)
+    pub bootstrap_dir: PathBuf,    // /var/lib/dns-manager/bootstrap
+}
+```
+
+`Paths::with_root(prefix)` supports temp-directory tests. Bootstrap and teardown take a `Paths` plus a `UnitController`, so they never touch the host in tests.
+
+State-dir mode is deliberately `0751`: traversal without listing, so the Caddy user can reach `public/` in M5 while `state.json` and backups remain `0600`.
+
+### 4.2 `state.json` (schema version 1)
+
+```json
+{
+  "schema_version": 1,
+  "revision": 0,
+  "updated_at": "2026-11-15T10:00:00Z",
+  "node": {
+    "id": "3f2c…",
+    "name": "workstation",
+    "advertised_address": null,
+    "status": "starting",
+    "last_seen": "2026-11-15T10:00:00Z"
+  },
+  "zones": {},
+  "routes": {},
+  "port_allocations": {}
+}
+```
+
+- `node.id` is generated once and persisted; it is the future peer identity anchor (MM-1).
+- `Route`, `Binding`, and `PortAllocation` follow ADR-0008 exactly, even though M1 exposes no route API. `zone`, `state`, health, and lease expiry are not stored.
+- `zones` holds only zones added at runtime, so it stays empty in M1. Zones from `config.toml` are never copied into it (ADR-0008).
+- Unknown fields are preserved when the file is rewritten.
+- `routes` is keyed by canonical lowercase hostname (ADR-0005 identity choice).
+- `port_allocations` is keyed by port number.
+
+### 4.3 Durability (ADR-0002, exactly)
+
+1. Serialize to `state.json.tmp.<pid>` in the state directory.
+2. `File::sync_all()`.
+3. Rotate `state.json.bak.4 → .5`, … `state.json → .bak.1` (five generations).
+4. `rename(tmp, state.json)`.
+5. `fsync()` the state directory.
+
+Load path: parse failure → move live file to `state.json.corrupt.<unix-ts>`, log a critical event, try `.bak.1 … .bak.5` in order, else start empty. A load failure is never fatal; the daemon still binds the socket and reports degraded.
+
+Migrations: `const MIGRATIONS: &[Migration]` keyed by `from_version`; a backup is forced before any migration; an unknown newer version refuses to start rather than guess.
+
+### 4.4 Instance lock
+
+`flock(LOCK_EX | LOCK_NB)` on `/run/dns-manager/daemon.lock`. On contention: exit with the ADR-0005 conflict category (`3`) and a message naming the lock path. The lock file descriptor is held for the process lifetime.
+
+---
+
+## 5. Configuration
+
+`/etc/dns-manager/config.toml`, root-owned `0644`, listed in `backup=()` in M5, read-only to the daemon.
+
+```toml
+[daemon]
+log_level = "info"
+
+[network]
+advertised_address = ""              # explicit override (tier 1)
+advertised_interface = ""            # explicit override (tier 1)
+include_interfaces = []
+exclude_interfaces = ["docker*","veth*","br-*","virbr*","wg*","tun*","tailscale*","zt*"]
+debounce_interval = "2s"
+min_apply_interval = "5s"
+safety_poll_interval = "30s"
+
+[dns]
+upstreams = ["1.1.1.1", "9.9.9.9"]   # or the string "inherit"
+record_ttl = 30
+
+[lifecycle]
+audit_interval = "60s"
+apply_timeout = "10s"
+
+[access]
+socket_group = "dns-manager"
+admin_group  = "wheel"
+
+[[zones]]
+name = "myapp.test"
+tls  = "internal"
+```
+
+Rules:
+
+- Precedence: built-in defaults → file → per-zone settings.
+- Validation errors name the exact TOML path, e.g. `zones[0].name: not a valid DNS zone`.
+- Zone names are canonicalized to lowercase and must be valid multi-label names.
+- `upstreams` accepts a non-empty IP list or the literal `"inherit"`; anything else is a validation error. `"inherit"` is also an error when no real-upstreams file is available (ADR-0009).
+- SIGHUP (and `POST /v1/reload`) parses into a candidate `Config`. On error the running config is kept and a warning event is emitted. Only reloadable fields are swapped; changing `state_dir` or the socket path requires a restart and is reported as such.
+- `[logging]` (`level`, `format`) is reserved for M5; M1 logs compactly to stderr, which systemd captures.
+
+---
+
+## 6. Network snapshot and address selector
+
+### 6.1 Snapshot
+
+One-shot `rtnetlink` dump of links, addresses, and routes into:
+
+```rust
+pub struct NetworkSnapshot {
+    pub links: Vec<LinkInfo>,        // index, name, kind (IFLA_INFO_KIND), flags, carrier
+    pub addresses: Vec<AddressInfo>, // link, address, prefix, flags (tentative/deprecated)
+    pub routes: Vec<RouteInfo>,      // destination, gateway, oif, metric, protocol
+    pub captured_at: Instant,
+}
+```
+
+`classify()` marks each link `Physical | Virtual(Veth|Bridge|Wireguard|Tun|Tap|Other)` from `IFLA_INFO_KIND`, then applies `include_interfaces` (whitelist wins) and `exclude_interfaces` globs via `globset`. Soft-deprecated (`IFA_F_DEPRECATED`) and tentative (`IFA_F_TENTATIVE`) addresses are dropped.
+
+### 6.2 Selector
+
+```rust
+pub fn select(snapshot: &NetworkSnapshot, cfg: &NetworkConfig)
+    -> Selection { address: IpAddr, reason: SelectionReason, degraded: Option<String> }
+```
+
+Tiers, in order (ADR-0004):
+
+1. `advertised_address`, else `advertised_interface`'s primary IPv4.
+2. Primary IPv4 of the physical interface carrying the default route; tunnel interfaces are skipped even when a VPN owns the default route (FR-18).
+3. First private IPv4 (`10/8`, `172.16/12`, `192.168/16`) on a physical link with carrier.
+4. `127.0.0.1`, with `degraded: "no LAN address"`.
+
+`reason` is a human string used verbatim by status and doctor (`"default-route interface wlan0"`, `"configured override"`, `"fallback: first private address on enp3s0"`, `"degraded: no LAN address"`).
+
+### 6.3 M1 scheduling
+
+- Snapshot at startup, after each audit tick, and every `safety_poll_interval` (30 s).
+- If the selected address differs from the node record: update `node.advertised_address`, increment `revision`, persist, emit `AddressChanged { old, new, reason }`, wake the reconciler.
+- Per-subsystem `min_apply_interval` (5 s) is enforced by the scheduler, not the selector.
+- Unit tests are table-driven over snapshot fixtures: Wi-Fi default route, VPN default route, docker-only, no carrier, explicit address, explicit interface, loopback-only.
+
+---
+
+## 7. dnsmasq manager
+
+### 7.1 Artifact location
+
+```
+/etc/dnsmasq.d/dns-manager/           0755 dns-manager:dns-manager
+├── dns-manager.conf                  0644  (live, generated)
+├── .prev/dns-manager.conf            0644  (last known good)
+└── .staging/dns-manager.conf.<id>    0644  (never matches *.conf)
+```
+
+Bootstrap adds one line to `/etc/dnsmasq.conf`:
+
+```
+conf-dir=/etc/dnsmasq.d/dns-manager,*.conf
+```
+
+The `*.conf` filter is what keeps `.staging/` and `.prev/` invisible to dnsmasq. The unit gets `ReadWritePaths=/etc/dnsmasq.d/dns-manager` and nothing else under `/etc`.
+
+### 7.2 Rendered content
+
+Deterministic ordering, marker header, one block per zone sorted by zone name:
+
+```
+# Generated by dns-manager. Do not edit.
+bind-dynamic
+local-service
+no-resolv
+server=1.1.1.1
+server=9.9.9.9
+local-ttl=30
+local=/myapp.test/
+address=/myapp.test/192.168.1.42
+```
+
+- `address=` answers A for the zone and all subdomains; `local=` makes the zone authoritative-local so unknown names return NXDOMAIN rather than leaking upstream, and AAAA returns NODATA (FR-21/FR-24). The integration test asserts the empty-AAAA behaviour explicitly.
+- `local-service` keeps dnsmasq from answering non-local clients (SEC-1).
+- `upstreams = "inherit"` replaces `no-resolv` and every `server=` line with one `resolv-file=` line: `/run/systemd/resolve/resolv.conf` when systemd-resolved is in use, otherwise `/run/NetworkManager/no-stub-resolv.conf`. It never reads `/etc/resolv.conf`, which can loop (FR-28, ADR-0009).
+- `record_ttl` feeds `local-ttl`.
+
+### 7.3 Pipeline
+
+1. **Plan** — render the byte buffer from desired state; if its SHA-256 equals `applied.dns.artifact_hash` and the unit is active, skip.
+2. **Render** — write to `.staging/dns-manager.conf.<id>`.
+3. **Validate** — `dnsmasq --test --conf-file=<staged>`; non-zero exit aborts before any swap.
+4. **Swap** — move the live file into `.prev/`, rename the staged file into place.
+5. **Validate the whole config** — `dnsmasq --test` against `/etc/dnsmasq.conf`; failure rolls back before touching the service.
+6. **Apply** — `RestartUnit("dnsmasq.service", "replace")` with job tracking (wildcard address lines are not re-read on reload, so restart is required).
+7. **Verify** — for each zone, hickory query `probe.<zone>` against `127.0.0.1:53`: A equals the advertised address, AAAA is empty, TTL within tolerance.
+8. **Commit or roll back** — on success record `applied.dns = { revision, artifact_hash, result }`; on failure restore `.prev/`, restart, re-verify, emit `rolled-back`, mark the subsystem failed.
+
+Restart blips are expected to be sub-second; clients retry.
+
+---
+
+## 8. Reconciler
+
+### 8.1 Model
+
+- One writer task owns `DesiredState`. Every input is a single `Event` enum on an `mpsc` channel (control request, `AddressChanged`, audit tick, apply result, shutdown).
+- Every accepted mutation increments `revision` and is persisted **before** acknowledgement.
+- Slow work (rendering, subprocess validation, D-Bus calls, DNS queries) runs in subsystem tasks, never in the core loop; results return as events.
+
+### 8.2 Scheduler
+
+- Coalescing window: 200 ms quiet, 500 ms hard cap (route bursts arrive in M2; the mechanism is built and unit-tested now with synthetic events).
+- Per-subsystem `min_apply_interval` (5 s) between network-driven applies.
+- Per-subsystem exponential backoff: 1 s doubling to 60 s, reset on success. Subsystems never block each other.
+
+### 8.3 Pipeline
+
+```rust
+#[async_trait]
+pub trait Subsystem {
+    fn id(&self) -> SubsystemId;
+    async fn render(&self, desired: &DesiredState) -> Result<ArtifactSet>;
+    async fn validate(&self, artifacts: &ArtifactSet) -> Result<()>;
+    async fn swap(&self, artifacts: &ArtifactSet) -> Result<()>;
+    async fn apply(&self) -> Result<()>;
+    async fn verify(&self) -> Result<()>;
+    async fn rollback(&self) -> Result<()>;
+}
+```
+
+`Pipeline::run` implements the seven steps once, including "skip when hash matches", rollback bookkeeping, revision recording, and events. The DNS manager is the first implementation; the proxy manager in M2 reuses it unchanged.
+
+### 8.4 Audit
+
+Every `audit_interval` (60 s): re-render everything, compare hashes, re-check unit state, re-run verification queries, and repair drift through the same pipeline. Emits `apply-failed` / `service-restarted` when it repairs something.
+
+### 8.5 Read model and startup
+
+- The core publishes `Arc<StatusSnapshot>` through a `watch` channel; request handlers read the latest value and never take a lock.
+- Startup: lock → load state → give leases a full TTL and drop lapsed PID and path bindings (ADR-0008; no bindings exist in M1) → bind socket → `sd_notify(READY=1)` with `STATUS=reconciling` → snapshot/select → full reconcile → `STATUS=ready` when applied revisions match desired.
+
+---
+
+## 9. Service supervisor
+
+```rust
+#[async_trait]
+pub trait UnitController {
+    async fn unit_state(&self, unit: &str) -> Result<UnitState>;
+    async fn start(&self, unit: &str) -> Result<()>;
+    async fn reload(&self, unit: &str) -> Result<()>;
+    async fn restart(&self, unit: &str) -> Result<()>;
+    async fn reload_or_restart(&self, unit: &str) -> Result<()>;
+    async fn watch(&self) -> Result<BoxStream<'static, UnitStateChange>>;
+}
+```
+
+- `SystemdUnits` uses `zbus::Connection::system()`.
+- Race-free job tracking: open the `JobRemoved` stream **before** issuing the call, then filter on the returned job object path with `apply_timeout`.
+- Units exercised in M1: `dnsmasq.service`. `caddy.service` is only queried for state in M1; `reload_or_restart` is used from M2.
+- Errors map to ADR-0005 codes: `apply-failed`, `timeout`, `daemon-unreachable`.
+- `packaging/50-dns-manager.rules` is ES5-only, returns a single-shot `polkit.Result.YES`, is restricted to the two units (M3 adds `reload` of `systemd-resolved.service`, ADR-0009), and never returns `NO` (so `wheel`/root still fall through to their own policy).
+- `watch()` backs the audit's unit-state check in M1; the event-driven re-verify loop lands in M3.
+
+---
+
+## 10. Control server and CLI slice
+
+### 10.1 Server
+
+- Path `/run/dns-manager/control.sock`, mode `0660`, owner `dns-manager:dns-manager`, created via `RuntimeDirectory`.
+- `axum` on `tokio::net::UnixListener`; HTTP/1.1; `/v1` prefix.
+- Identity from `SO_PEERCRED` on accept; `Admin` = `uid == 0` or member of `admin_group`; `Standard` = member of `socket_group`.
+- Request size limit (64 KiB) from the start; per-uid rate limiting is M4.
+
+| Method | Path | Access | Purpose |
+|---|---|---|---|
+| GET | `/v1/status` | Standard | Status snapshot |
+| GET | `/v1/doctor` | Standard | Doctor report |
+| POST | `/v1/reload` | Admin | Re-read config |
+| GET | `/v1/version` | Standard | Version + capability list |
+
+Responses use the ADR-0005 envelope. `GET /v1/doctor` returns `200` with `ok: true` even when checks fail; the report carries severity, and the CLI maps a failed check to exit category `5`.
+
+### 10.2 CLI
+
+```
+dns-manager status [--json]
+dns-manager doctor [--json]
+dns-manager reload
+dns-manager version [--json]
+dns-manager completions <shell>
+dns-manager bootstrap [--dry-run] [--yes]
+dns-manager teardown [--dry-run] [--yes]
+dns-manager daemon --config /etc/dns-manager/config.toml
+```
+
+- Results on stdout, diagnostics on stderr.
+- Exit categories: `0` success, `2` usage/validation, `3` conflict (instance lock), `4` not found, `5` apply/runtime failure (including failed doctor checks), `6` daemon unreachable, `1` internal.
+- `bootstrap` and `teardown` run client-side as root and never go through the socket.
+- CLI errors print `error.code` plus `hint` when present, so scripts and humans see the same contract.
+
+---
+
+## 11. Bootstrap and teardown
+
+### 11.1 Bootstrap
+
+`bootstrap [--dry-run] [--yes]` — interactive by default, idempotent, safe to re-run.
+
+**Inspect** — no writes:
+
+- packages: `dnsmasq` (required), `caddy`, `polkit`, `ca-certificates-utils` (reported)
+- unit states for `dnsmasq.service` and `caddy.service`
+- port 53 holders (best effort, see §12)
+- `/etc/dnsmasq.conf`: presence of our `conf-dir` line, duplicates, syntax
+- existing `/etc/dnsmasq.d/*.conf` entries that already mention managed zones
+- resolver stack: systemd-resolved stub on `127.0.0.53:53`, `/etc/resolv.conf` target
+- Caddy admin binding: Unix socket or loopback only (reported, not changed in M1)
+- candidate interfaces from a live snapshot
+
+**Plan** — an ordered `Vec<Change>` with a unified diff per file:
+
+```rust
+enum Change {
+    EnsureDir { path, owner, mode },
+    AppendLine { path, line, marker },
+    CreateFile { path, contents, owner, mode },
+    EnableUnit { unit },
+    StartUnit { unit },
+}
+```
+
+**Apply**:
+
+1. Back up every touched file once into `bootstrap/backups/<unix-ts>/<absolute-path>`, recording the original SHA-256.
+2. Write with the marker `# managed by dns-manager`; every managed line is removable by marker.
+3. Create `/etc/dnsmasq.d/dns-manager/` as `dns-manager:dns-manager 0755`.
+4. Append `conf-dir=/etc/dnsmasq.d/dns-manager,*.conf` if absent.
+5. Enable and start `dnsmasq.service` via the `UnitController`.
+6. Append a manifest entry per change.
+
+**Manifest** (`bootstrap/manifest.json`, `version: 1`):
+
+```json
+{
+  "version": 1,
+  "created_at": "…",
+  "changes": [
+    { "kind": "append-line", "path": "/etc/dnsmasq.conf",
+      "marker": "# managed by dns-manager",
+      "backup": "backups/1763…/etc/dnsmasq.conf",
+      "sha256_before": "…", "sha256_after": "…" },
+    { "kind": "ensure-dir", "path": "/etc/dnsmasq.d/dns-manager",
+      "owner": "dns-manager", "group": "dns-manager", "mode": "0755" },
+    { "kind": "unit-enable", "unit": "dnsmasq.service" }
+  ]
+}
+```
+
+Re-runs compare against the manifest and current hashes; drift is re-planned, the original backup is never overwritten, and already-correct state is skipped silently.
+
+### 11.2 Teardown
+
+`teardown [--dry-run] [--yes]` reverses the manifest in reverse order: stop/disable units it enabled, remove only marker-owned lines and files, restore backups, and leave everything else untouched. It never deletes `state.json` unless `--purge` is passed (reserved for M5).
+
+---
+
+## 12. Status and doctor
+
+### 12.1 Status
+
+```rust
+pub struct StatusSnapshot {
+    pub daemon: DaemonStatus,        // ready | reconciling | degraded, version, uptime, revision
+    pub node: NodeStatus,            // id, name, advertised_address, reason, degraded_reason
+    pub zones: Vec<ZoneStatus>,      // name, advertised address, dns state
+    pub subsystems: Subsystems,      // dns: applied_revision, last_result, last_error, unit state
+    pub routes: RouteCounts,         // by state; all zero in M1
+    pub warnings: Vec<Warning>,
+}
+```
+
+Warnings include "degraded: no LAN address", "address changed recently — DHCP reservation advised", "applied revision behind desired", "dnsmasq unit not active".
+
+### 12.2 Doctor
+
+Each check yields `{ id, severity: pass|warn|fail, summary, hint }`:
+
+1. `packages` — `dnsmasq` present; `caddy`, `polkit`, `ca-certificates-utils` reported.
+2. `units` — `dnsmasq.service` enabled and active; `caddy.service` reported.
+3. `port-53` — UDP/TCP 53 held by dnsmasq or free; other holders named when resolvable.
+4. `dropin-hash` — live artifact hash equals the last applied hash.
+5. `dns-answers` — every zone answers `probe.<zone>` with the advertised A and an empty AAAA.
+6. `state` — state loaded without corruption fallback; revision consistent.
+7. `config` — current file parses; running config matches.
+8. `address` — selection reason sane; degraded/loopback flagged with the stale-device hint.
+
+The "Caddy import present" check arrives with the proxy manager in M2 (ADR-0007).
+
+**Port-owner honesty:** `/proc/net/udp{,6}` is world-readable, but mapping a root-owned socket inode to a PID requires root. When the PID cannot be resolved, the hint reads: `run sudo ss -lunp 'sport = :53'`.
+
+---
+
+## 13. systemd unit and packaging seed
+
+`packaging/dns-manager.service`, smoke-tested in M1, installed in M5:
+
+```ini
+[Unit]
+Description=dns-manager daemon
+After=network.target dnsmasq.service caddy.service
+Wants=dnsmasq.service caddy.service
+
+[Service]
+Type=notify
+User=dns-manager
+Group=dns-manager
+ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+StateDirectory=dns-manager
+StateDirectoryMode=0751
+RuntimeDirectory=dns-manager
+RuntimeDirectoryMode=0750
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# /proc must stay readable for cross-UID PID liveness (ADR-0005)
+ProtectProc=default
+ProcSubset=all
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+# The one narrow writable location outside the state directory
+ReadWritePaths=/etc/dnsmasq.d/dns-manager
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Also checked in:
+
+- `packaging/dns-manager.conf` (sysusers) — `u! dns-manager - "dns-manager daemon" /var/lib/dns-manager`
+- `packaging/dns-manager.tmpfiles` — `d /etc/dnsmasq.d/dns-manager 0755 dns-manager dns-manager -` and `d /var/lib/dns-manager/public 0755 dns-manager dns-manager -`
+- `packaging/50-dns-manager.rules` — polkit rule
+- `packaging/config.toml` — default config
+
+No unit is enabled by the package; the install message points at `sudo dns-manager bootstrap`.
+
+`MemoryDenyWriteExecute` is kept but flagged: re-audit when M2 adds the proxy manager's dependencies, and drop it if any dependency JITs.
+
+---
+
+## 14. Testing
+
+| Layer | What it proves |
+|---|---|
+| Unit | hostname/slug derivation, collision rules, config validation, selector tiers and reasons, classifier globs, state rotation and corruption recovery, backoff, manifest reversibility |
+| Golden (`insta`) | rendered drop-in for single zone, multi-zone, explicit upstreams, `inherit`, explicit address override, degraded loopback |
+| Property (`proptest`) | renderer output is deterministic and never contains unescaped input; hostname validation totality |
+| Fake-driven | full seven-step pipeline success and each failure point; rollback restores `.prev`; supervisor job timeout; bootstrap plan/diff/apply against a temp root with a fake `UnitController` |
+| Integration (root, network namespace) | real dnsmasq: apply, A answer, empty AAAA, address-change re-render, invalid-content rollback, corrupted-state recovery, `teardown` restoration |
+| Security | socket mode and permissions, unauthorized `reload` rejected, oversized request rejected, hostname/path validation fuzz corpus |
+
+Integration tests are gated behind `--features integration` (root + dnsmasq) and skipped in normal CI.
+
+### M1 exit criteria
+
+1. `cargo build --locked`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` all clean.
+2. Unit starts under systemd, reports `READY=1`, survives `systemctl restart`, state persists across restart, a second instance exits with category `3` and a clear message.
+3. `bootstrap --dry-run` prints an exact diff; `bootstrap --yes` makes dnsmasq answer `*.myapp.test` with the selected address for both the host and a second LAN device.
+4. A simulated address change updates the DNS answer within one poll plus one apply window, emits `address-changed`, and surfaces the stale-device advisory in status.
+5. Corrupting `state.json` falls back to a backup and logs it; `teardown` restores the pre-bootstrap files.
+6. `status`, `doctor`, `reload`, and `version` work over the socket in both human and `--json` modes.
+
+---
+
+## 15. Work breakdown
+
+Ordered so each step is independently verifiable:
+
+1. Workspace, toolchain, lint/format, CI, `dns-manager version`.
+2. `Paths`, `error.rs` (code → exit-category mapping), config model/load/validate.
+3. State model, store, node identity, lock, migration stub.
+4. Logging, event bus, status read-model plumbing.
+5. Network snapshot, classifier, selector, fixtures and tests.
+6. `UnitController` trait + zbus implementation + job tracking + polkit rule + unit file.
+7. dnsmasq render/validate/swap/apply/verify/rollback + golden tests.
+8. Reconciler: scheduler, pipeline, audit, backoff, fake-subsystem tests.
+9. Control server + CLI slice + envelope + exit codes.
+10. Bootstrap: inspect, plan, diff, apply, manifest; then teardown.
+11. Doctor checks and port-owner helper.
+12. sd_notify, signal handling, graceful shutdown, unit smoke test.
+13. Integration suite and VM acceptance run.
+
+Staging and committing remain the user's responsibility.
+
+---
+
+## 16. Risks and follow-ups
+
+### Risks
+
+- **AAAA assumption.** `local=` + `address=` should yield NODATA for AAAA. The integration test is the gate; if it fails, add an explicit zone-scoped empty answer and record the change.
+- **`local-service`** restricts answers to local subnets. Verify it neither blocks the loopback verification query nor breaks a LAN device on a routed subnet.
+- **`MemoryDenyWriteExecute`** may conflict with a future dependency; re-check at M2.
+- **`IPAddressAllow=localhost`** is correct while dnsmasq owns upstream DNS. Revisit if the daemon ever needs a LAN address.
+- **Poll-only watcher** intentionally misses the 1 s detection target; M3 closes it.
+- **`/proc` relaxation** (`ProtectProc=default`) is untested against real cross-UID PID visibility until bindings land in M3/M4.
+- **dnsmasq restart** drops the cache briefly. Acceptable per spec; if noisy, evaluate hosts-style records in a later milestone.
+
+### Doc follow-ups
+
+Done: the drop-in location is in ADR-0001, the Caddy apply path is ADR-0007, and **Managed Directory** is in `GLOSSARY.md`.
+
+### Explicit non-goals for this plan
+
+- No route registration, bindings, leases, ports, hooks, or SSE.
+- No Caddy file writing, TLS configuration, or trust tooling.
+- No PKGBUILD, man pages, status page, or firewall helper.
+- No peer group, replication, or shared CA.

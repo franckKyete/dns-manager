@@ -374,11 +374,11 @@ Worked example: machine B registers `app.myapp.test` for an app running on B. B'
 
 ## 14. Open Questions and Future Work
 
-1. **Language and runtime:** recommended direction is a single static binary in Go or Rust; final choice pending library availability for netlink, systemd D-Bus and Unix socket HTTP.
-2. **Privilege model:** unprivileged user with polkit (preferred) versus sandboxed root. Needs a prototype to confirm everything required works without root.
+1. **Language and runtime:** resolved: Rust, as a single static binary (ADR-0001).
+2. **Privilege model:** resolved: a dedicated unprivileged user with narrow polkit rules (ADR-0001).
 3. **Embedded DNS instead of dnsmasq:** a small built-in DNS responder with forwarding would remove restarts for wildcard changes, allow per-interface answers, and remove one dependency, at the cost of owning DNS correctness and caching. The peer group makes this more attractive, since the daemon already holds every record.
-4. **Caddy ownership:** drop-in directory (chosen for v1) versus the daemon owning the entire Caddy configuration through its API.
-5. **State store format:** embedded transactional database (recommended) versus atomically written structured file.
+4. **Caddy ownership:** resolved for v1: an imported directory, applied through systemd (ADR-0007).
+5. **State store format:** resolved: an atomically written JSON file (ADR-0002, ADR-0008).
 6. **Replication implementation:** a purpose-built per-owner log with anti-entropy (described in MM-5, recommended given single-writer ownership) versus an existing library for gossip or conflict-free replicated data.
 7. **Client failover:** two DNS servers offered by DHCP (simple, required) versus a floating virtual address between machines (seamless, extra moving part). Decide whether the floating address belongs in the first peer-group release.
 8. **Shared CA distribution:** every machine holds the root signing key (simple, resilient, larger exposure) versus one machine holds the root and issues intermediates to the others (smaller exposure, but the root machine is needed to rotate).
@@ -387,4 +387,4 @@ Worked example: machine B registers `app.myapp.test` for an app running on B. B'
 11. **mDNS publication:** publishing names via multicast DNS would let `.local` zones work on phones and Apple devices without DNS configuration. Candidate for a later version.
 12. **Split horizon and IPv6:** per-interface answers and AAAA support.
 13. **Docker integration:** automatic route discovery from container labels, registering routes for containers as they start and stop.
-14. **Naming:** final product name, socket path, cluster port and configuration paths.
+14. **Naming:** resolved except for the cluster port: `dns-manager` (ADR-0001), `/run/dns-manager/control.sock` (ADR-0003), and `/etc/dns-manager/config.toml`.

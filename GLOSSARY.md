@@ -44,6 +44,10 @@ _Avoid_: Sync engine, updater
 A file, unit drop-in, or resolver setting generated and owned by the daemon.
 _Avoid_: Generated file, config snippet
 
+**Managed Directory**:
+A directory that only the daemon writes to, holding its Managed Artifacts for one service.
+_Avoid_: Drop-in directory, sites directory
+
 **Reserved Host**:
 A hostname inside a managed zone that the daemon owns and callers cannot register, such as `ca.<zone>`.
 _Avoid_: Built-in name, system host
