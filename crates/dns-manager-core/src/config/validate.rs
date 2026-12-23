@@ -14,6 +14,9 @@ const MAX_DEBOUNCE: Duration = Duration::from_secs(10);
 /// Shorter intervals would keep the daemon busy; longer ones would overflow timers.
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// systemd refuses a service that starts more than 5 times in 10 seconds, and then dnsmasq stays
+/// down. A failed apply starts it twice.
+const MIN_APPLY_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Leaves room for the longest name the daemon adds to a Zone, `status.<zone>`.
@@ -41,7 +44,7 @@ pub(super) fn validate(config: &Config) -> Vec<Problem> {
         (
             "network.min_apply_interval",
             network.min_apply_interval,
-            MIN_INTERVAL,
+            MIN_APPLY_INTERVAL,
             MAX_INTERVAL,
         ),
         (

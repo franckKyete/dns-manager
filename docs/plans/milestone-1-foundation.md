@@ -209,7 +209,7 @@ advertised_interface = ""            # explicit override (tier 1)
 include_interfaces = []
 exclude_interfaces = ["docker*","veth*","br-*","virbr*","wg*","tun*","tailscale*","zt*"]
 debounce_interval = "2s"
-min_apply_interval = "5s"
+min_apply_interval = "5s"            # at least 5s
 safety_poll_interval = "30s"
 
 [dns]
@@ -236,6 +236,7 @@ Rules:
 - Zone names are canonicalized to lowercase and must be valid multi-label names.
 - `upstreams` accepts a non-empty IP list or the literal `"inherit"`; anything else is a validation error. `"inherit"` is also an error when no real-upstreams file is available (ADR-0009).
 - SIGHUP (and `POST /v1/reload`) parses into a candidate `Config`. On error the running config is kept and a warning event is emitted. Only reloadable fields are swapped; changing `state_dir` or the socket path requires a restart and is reported as such.
+- `min_apply_interval` must be at least 5 s: systemd refuses more than 5 starts in 10 s, and a failed apply uses two.
 - `[logging]` (`level`, `format`) is reserved for M5; M1 logs compactly to stderr, which systemd captures.
 
 ---
@@ -275,7 +276,8 @@ Tiers, in order (ADR-0004):
 
 ### 6.3 M1 scheduling
 
-- Snapshot at startup, after each audit tick, and every `safety_poll_interval` (30 s).
+- Snapshot at startup, at each audit tick, after a reload, and every `safety_poll_interval` (30 s).
+- A different address counts once every snapshot agreed on it for `debounce_interval` (2 s); a snapshot at the end of that time confirms it. The first selection after a start counts at once, except that a missing LAN does not replace a stored LAN address in the first 30 s, because DHCP may not be done yet. While there is no LAN, the network is read about every `debounce_interval`. A snapshot that fails keeps the address and raises a warning.
 - If the selected address differs from the node record: update `node.advertised_address`, increment `revision`, persist, emit `AddressChanged { old, new, reason }`, wake the reconciler.
 - Per-subsystem `min_apply_interval` (5 s) is enforced by the scheduler, not the selector.
 - Unit tests are table-driven over snapshot fixtures: Wi-Fi default route, VPN default route, docker-only, no carrier, explicit address, explicit interface, loopback-only.
@@ -343,14 +345,15 @@ Restart blips are expected to be sub-second; clients retry.
 ### 8.1 Model
 
 - One writer task owns `DesiredState`. Every input is a single `Event` enum on an `mpsc` channel (control request, `AddressChanged`, audit tick, apply result, shutdown).
-- Every accepted mutation increments `revision` and is persisted **before** acknowledgement.
+- Every accepted mutation increments `revision` and is persisted **before** acknowledgement. If that fails, the change is not adopted.
+- A config reload is such a mutation when it changes what subsystems render from: the zones, the DNS settings, or the Advertised Address. The state file then only gets the new revision, never the configuration. Other settings, such as intervals, take effect without a new revision. A successful reload always asks for a run.
 - Slow work (rendering, subprocess validation, D-Bus calls, DNS queries) runs in subsystem tasks, never in the core loop; results return as events.
 
 ### 8.2 Scheduler
 
 - Coalescing window: 200 ms quiet, 500 ms hard cap (route bursts arrive in M2; the mechanism is built and unit-tested now with synthetic events).
-- Per-subsystem `min_apply_interval` (5 s) between network-driven applies.
-- Per-subsystem exponential backoff: 1 s doubling to 60 s, reset on success. Subsystems never block each other.
+- Per-subsystem `min_apply_interval` (5 s) after every run that changed something or failed, whatever asks for the next one. systemd allows dnsmasq 5 starts in 10 s, and a failed apply uses two.
+- Per-subsystem exponential backoff: 1 s doubling to 60 s, reset on success. A change or an explicit request does not wait for it, only for the minimum interval. Subsystems never block each other.
 
 ### 8.3 Pipeline
 
@@ -375,7 +378,7 @@ pub trait Subsystem: Send + Sync {
 
 ### 8.4 Audit
 
-Every `audit_interval` (60 s): re-render everything, compare hashes, re-check unit state, re-run verification queries, and repair drift through the same pipeline. Emits `apply-failed` / `service-restarted` when it repairs something.
+Every `audit_interval` (60 s): re-render everything, compare hashes, re-check unit state, re-run verification queries, and repair drift through the same pipeline. Emits `service-restarted` and `applied` when it repairs something, `apply-failed` when it cannot, and nothing when there is no drift.
 
 ### 8.5 Read model and startup
 
