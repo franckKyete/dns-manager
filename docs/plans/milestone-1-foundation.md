@@ -317,7 +317,7 @@ local=/myapp.test/
 address=/myapp.test/192.168.1.42
 ```
 
-- `address=` answers A for the zone and all subdomains; `local=` makes the zone authoritative-local so unknown names return NXDOMAIN rather than leaking upstream, and AAAA returns NODATA (FR-21/FR-24). The integration test asserts the empty-AAAA behaviour explicitly.
+- `address=` answers A for the zone and all subdomains; `local=` keeps every other query for the zone from leaking upstream, so AAAA and all other types return NODATA (FR-21/FR-24). No name inside a zone returns NXDOMAIN. The integration test asserts the empty-AAAA behaviour explicitly.
 - `local-service` keeps dnsmasq from answering non-local clients (SEC-1).
 - `upstreams = "inherit"` replaces `no-resolv` and every `server=` line with one `resolv-file=` line: `/run/systemd/resolve/resolv.conf` when systemd-resolved is in use, otherwise `/run/NetworkManager/no-stub-resolv.conf`. It never reads `/etc/resolv.conf`, which can loop (FR-28, ADR-0009).
 - `record_ttl` feeds `local-ttl`.
