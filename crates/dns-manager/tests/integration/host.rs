@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::{self, Permissions};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,8 @@ pub const ADDRESS_CHANGE_WINDOW: Duration = POLL
     .saturating_add(APPLY);
 /// Enough for a failed apply, its rollback, and the retry after it.
 pub const APPLY_LIMIT: Duration = Duration::from_secs(40);
+/// Longer than any command waits for the daemon.
+const COMMAND_LIMIT: &str = "60";
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 const PASSWD: &str = "\
@@ -98,6 +100,8 @@ impl User {
 pub struct Host {
     pub systemd: Systemd,
     pub lan: Lan,
+    /// The sockets of systemd-resolved, which dnsmasq has to live with.
+    _resolved: (UdpSocket, TcpListener),
 }
 
 impl Host {
@@ -125,9 +129,15 @@ impl Host {
         std::os::unix::fs::chown(runtime_dir, Some(801), Some(801)).unwrap();
         fs::create_dir(Path::new(CONFIG).parent().unwrap()).unwrap();
 
+        let lan = Lan::new();
+        let stub = (Ipv4Addr::new(127, 0, 0, 53), 53);
         let host = Self {
             systemd: Systemd::new(),
-            lan: Lan::new(),
+            lan,
+            _resolved: (
+                UdpSocket::bind(stub).unwrap(),
+                TcpListener::bind(stub).unwrap(),
+            ),
         };
         host.configure(&[ZONE]);
         host
@@ -162,15 +172,23 @@ impl Host {
         fs::write(CONFIG, config).unwrap();
     }
 
-    /// Runs `dns-manager` as `user`.
+    /// Runs `dns-manager` as `user`. Fails the test if it does not end.
     pub fn cli(&self, user: User, args: &[&str]) -> Output {
         let name = user.name();
-        Command::new("setpriv")
+        let output = Command::new("timeout")
+            .args(["--kill-after=5", COMMAND_LIMIT, "setpriv"])
             .args(["--reuid", name, "--regid", name, "--init-groups", PROGRAM])
             .args(args)
             .stdin(Stdio::null())
             .output()
-            .unwrap()
+            .unwrap();
+        // From `timeout`: it had to end the command, or to kill it.
+        assert!(
+            !matches!(output.status.code(), Some(124 | 137)),
+            "[command: {args:?}] still ran after {COMMAND_LIMIT} s: {}",
+            text(&output)
+        );
+        output
     }
 
     /// The `data` of a successful `--json` command.

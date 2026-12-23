@@ -17,6 +17,8 @@ const DROP_IN_PARENT: &str = "/etc/dnsmasq.d";
 #[test]
 fn teardown_restores_a_host_that_already_used_dnsmasq() {
     isolated(|host| {
+        // Without this it does not start beside systemd-resolved.
+        host.append_to_dnsmasq_conf("\nbind-dynamic");
         fs::set_permissions(DNSMASQ_CONF, Permissions::from_mode(0o604)).unwrap();
         fs::create_dir(DROP_IN_PARENT).unwrap();
         fs::write(format!("{DROP_IN_PARENT}/mine.conf"), "domain=lan\n").unwrap();

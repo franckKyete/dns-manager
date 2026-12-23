@@ -35,6 +35,17 @@ fn dnsmasq_serves_the_zone_to_this_host_and_to_a_lan_device() {
             );
         }
 
+        // `local-service`: it is no resolver for the rest of the world.
+        let answer = host
+            .lan
+            .ask(Machine::DistantDevice, HOST, ZONE, RecordType::A);
+        assert!(answer.is_err(), "[dnsmasq: {DROP_IN}] {answer:?}");
+        let journal = host.systemd.journal(DNSMASQ);
+        assert!(
+            journal.contains("ignoring query from non-local network"),
+            "[network: {INTERFACE}] the query from another subnet did not arrive"
+        );
+
         let status = host.status();
         let subject = "[daemon: status]";
         assert_eq!(status["node"]["advertised_address"], "10.77.0.1");

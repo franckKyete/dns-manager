@@ -21,6 +21,8 @@ pub const HOST: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
 pub const MOVED_HOST: Ipv4Addr = Ipv4Addr::new(10, 88, 0, 1);
 /// The device is in both networks, as the one that follows the host to another Wi-Fi.
 const DEVICES: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(10, 88, 0, 2)];
+/// Of a device behind a router, so in no network of the host. The replies to it find their way.
+const DISTANT_DEVICE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
 const DEVICE_NAMESPACE: &str = "/run/netns/device";
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -29,6 +31,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 pub enum Machine {
     Host,
     Device,
+    DistantDevice,
 }
 
 pub struct Lan(());
@@ -47,6 +50,7 @@ impl Lan {
         for command in [
             format!("addr add {}/24 dev eth0", DEVICES[0]),
             format!("addr add {}/24 dev eth0", DEVICES[1]),
+            format!("addr add {DISTANT_DEVICE}/32 dev eth0"),
             "link set eth0 up".to_owned(),
         ] {
             ip(&format!("netns exec device ip {command}"));
@@ -72,15 +76,19 @@ impl Lan {
         name: &str,
         record_type: RecordType,
     ) -> Result<Answer, String> {
+        let source = match from {
+            Machine::DistantDevice => DISTANT_DEVICE,
+            _ => Ipv4Addr::UNSPECIFIED,
+        };
         match from {
-            Machine::Host => exchange(server, name, record_type),
+            Machine::Host => exchange(source, server, name, record_type),
             // Only the thread that enters a network namespace is in it.
-            Machine::Device => thread::scope(|scope| {
+            Machine::Device | Machine::DistantDevice => thread::scope(|scope| {
                 let asking = scope.spawn(|| {
                     let namespace = File::open(DEVICE_NAMESPACE).unwrap();
                     let kind = Some(LinkNameSpaceType::Network);
                     move_into_link_name_space(namespace.as_fd(), kind).unwrap();
-                    exchange(server, name, record_type)
+                    exchange(source, server, name, record_type)
                 });
                 asking.join().unwrap()
             }),
@@ -99,13 +107,18 @@ pub struct Answer {
     pub records: usize,
 }
 
-fn exchange(server: Ipv4Addr, name: &str, record_type: RecordType) -> Result<Answer, String> {
+fn exchange(
+    source: Ipv4Addr,
+    server: Ipv4Addr,
+    name: &str,
+    record_type: RecordType,
+) -> Result<Answer, String> {
     let mut request = Message::query();
     request.metadata.recursion_desired = true;
     let name = Name::from_ascii(format!("{name}.")).unwrap();
     request.add_query(Query::query(name, record_type));
 
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let socket = UdpSocket::bind((source, 0)).unwrap();
     socket.set_read_timeout(Some(ANSWER_TIMEOUT)).unwrap();
     let mut buffer = [0; 4096];
     let length = socket
