@@ -634,7 +634,7 @@ WantedBy=multi-user.target
 Also checked in:
 
 - `packaging/dns-manager.conf` (sysusers) — `u! dns-manager - "dns-manager daemon" /var/lib/dns-manager`
-- `packaging/dns-manager.tmpfiles` — `d /etc/dnsmasq.d/dns-manager 0755 dns-manager dns-manager -` and `d /var/lib/dns-manager/public 0755 dns-manager dns-manager -`
+- `packaging/dns-manager.tmpfiles` — `d /etc/dnsmasq.d/dns-manager 0755 dns-manager dns-manager -`, `d /var/lib/dns-manager 0751 dns-manager dns-manager -`, and `d /var/lib/dns-manager/public 0755 dns-manager dns-manager -`
 - `packaging/50-dns-manager.rules` — polkit rule
 - `packaging/config.toml` — default config
 

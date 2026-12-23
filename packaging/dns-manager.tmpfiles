@@ -1,3 +1,6 @@
 # tmpfiles.d(5): directories whose contents other services read.
 d /etc/dnsmasq.d/dns-manager 0755 dns-manager dns-manager -
+# Named although it is only a parent: root would own it otherwise. Then systemd gives everything in it
+# to the daemon when that starts, the record of bootstrap included, and teardown refuses the record.
+d /var/lib/dns-manager 0751 dns-manager dns-manager -
 d /var/lib/dns-manager/public 0755 dns-manager dns-manager -
