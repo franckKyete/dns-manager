@@ -1,6 +1,7 @@
 //! Command line entry point.
 
 pub mod args;
+pub mod client;
 pub mod commands;
 pub mod output;
 

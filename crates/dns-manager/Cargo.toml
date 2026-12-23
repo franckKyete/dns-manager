@@ -16,8 +16,8 @@ clap_complete = "4.6.12"
 dns-manager-core = { version = "0.1.0", path = "../dns-manager-core" }
 futures = "0.3.34"
 http-body-util = "0.1.5"
-hyper = "1.13.1"
-hyper-util = "0.1.22"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 sd-notify = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
