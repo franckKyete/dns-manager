@@ -23,13 +23,17 @@ use crate::dns::render::{Forwarding, ResolvFile};
 use crate::dns::verify::Verifier;
 use crate::domain::hostname::Hostname;
 use crate::error::{DaemonError, ErrorCode, Result};
+use crate::net::NetworkSnapshot;
 use crate::paths::Paths;
+use crate::reconcile::NetworkSource;
 use crate::service::traits::{UnitController, UnitState};
 use crate::service::units;
 
 /// How long to look for one fact. Longer than [`Doctor::ANSWER_TIMEOUT`], which gives a better
 /// message.
-const FACT_TIMEOUT: Duration = Duration::from_secs(5);
+const FACT_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long to look whether something changed meanwhile.
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(1);
 /// Zones to describe one by one. They usually share a cause.
 const LISTED_ZONES: usize = 3;
 
@@ -87,6 +91,7 @@ pub struct DoctorReport {
 pub struct Doctor {
     pub paths: Paths,
     pub units: Arc<dyn UnitController>,
+    pub network: Arc<dyn NetworkSource>,
     pub status: watch::Receiver<Arc<StatusSnapshot>>,
     /// The running configuration.
     pub config: watch::Receiver<Arc<Config>>,
@@ -99,27 +104,31 @@ impl Doctor {
     pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
     /// The most that [`run`](Self::run) can take: it looks twice if something changed meanwhile.
-    pub const RUN_LIMIT: Duration = FACT_TIMEOUT.saturating_mul(2);
+    pub const RUN_LIMIT: Duration = FACT_TIMEOUT
+        .saturating_add(RECHECK_TIMEOUT)
+        .saturating_mul(2);
 
     /// Runs every check. Takes a few milliseconds if all is well, and never fails as a whole: what
     /// cannot be found out is reported by the check that needed it.
     pub async fn run(&self) -> DoctorReport {
         let mut facts = self.gather().await;
-        if self.is_outdated(&facts) {
+        if self.is_outdated(&facts).await {
             facts = self.gather().await;
         }
         // Facts from before and after a change contradict each other without anything being wrong.
-        let pending = is_pending(&facts.status) || self.is_outdated(&facts);
+        let pending = is_pending(&facts) || self.is_outdated(&facts).await;
         self.judge(&facts, pending)
     }
 
     async fn gather(&self) -> Facts {
         let status = self.status.borrow().clone();
         let config = self.config.borrow().clone();
-        let (dnsmasq, caddy, resolved, answers, packages, holders, drop_in, files) = tokio::join!(
+        let (dnsmasq, caddy, resolved, daemon, network, answers, packages, holders, drop_in, files) = tokio::join!(
             self.unit(units::DNSMASQ),
             self.unit(units::CADDY),
             self.unit(units::RESOLVED),
+            self.unit(units::DAEMON),
+            fact("reading the network state", self.network.capture()),
             fact("asking dnsmasq", self.answers(&status, &config)),
             self.read("reading the installed packages", |doctor| {
                 Ok(bootstrap::packages(&doctor.paths))
@@ -140,6 +149,8 @@ impl Doctor {
             dnsmasq,
             caddy,
             resolved,
+            daemon,
+            network,
             answers,
             packages,
             holders,
@@ -149,7 +160,14 @@ impl Doctor {
     }
 
     /// Whether what the facts were compared with changed while they were gathered.
-    fn is_outdated(&self, facts: &Facts) -> bool {
+    async fn is_outdated(&self, facts: &Facts) -> bool {
+        let drop_in = self.read("reading the drop-in", Self::live_drop_in);
+        // The files change while the status does not when the same revision is applied again.
+        if let (Ok(then), Ok(Ok(now))) = (&facts.drop_in, timeout(RECHECK_TIMEOUT, drop_in).await)
+            && *then != now
+        {
+            return true;
+        }
         let (then, now) = (&facts.status, self.status.borrow().clone());
         then.daemon.revision != now.daemon.revision
             || then.node.advertised_address != now.node.advertised_address
@@ -164,7 +182,7 @@ impl Doctor {
         let checks = vec![
             check("packages", |found| check_packages(found, &facts.packages)),
             check("units", |found| {
-                check_units(found, &facts.dnsmasq, &facts.caddy);
+                check_units(found, facts, pending);
             }),
             check("port-53", |found| check_port(found, facts, pending)),
             check("dropin-hash", |found| {
@@ -176,7 +194,7 @@ impl Doctor {
             }),
             check("state", |found| check_state(found, status, &self.paths)),
             check("config", |found| check_config(found, facts)),
-            check("address", |found| check_address(found, status)),
+            check("address", |found| check_address(found, facts)),
         ];
         DoctorReport {
             severity: checks
@@ -254,6 +272,8 @@ struct Facts {
     dnsmasq: Result<UnitState>,
     caddy: Result<UnitState>,
     resolved: Result<UnitState>,
+    daemon: Result<UnitState>,
+    network: Result<NetworkSnapshot>,
     answers: Result<Answers>,
     packages: Result<Vec<Package>>,
     holders: Result<Vec<PortHolder>>,
@@ -269,6 +289,7 @@ enum Answers {
     Zones(Vec<(Hostname, Result<()>)>),
 }
 
+#[derive(PartialEq, Eq)]
 struct LiveDropIn {
     /// `None` if there is no such file.
     hash: Option<String>,
@@ -374,8 +395,14 @@ fn hint_of(error: &DaemonError, otherwise: &str) -> String {
     error.hint.clone().unwrap_or_else(|| otherwise.to_owned())
 }
 
-/// The Desired State is about to be applied, so differences are to be expected.
-fn is_pending(status: &StatusSnapshot) -> bool {
+/// The Desired State is about to be applied, or being applied once more, so differences are to be
+/// expected.
+fn is_pending(facts: &Facts) -> bool {
+    let again = facts.drop_in.as_ref().is_ok_and(|live| live.unproven);
+    is_unapplied(&facts.status) || (again && !facts.status.subsystems.dns.failed())
+}
+
+fn is_unapplied(status: &StatusSnapshot) -> bool {
     let dns = &status.subsystems.dns;
     !dns.failed() && !dns.is_at(status.daemon.revision)
 }
@@ -409,9 +436,9 @@ fn check_packages(found: &mut Findings, packages: &Result<Vec<Package>>) {
     }
 }
 
-fn check_units(found: &mut Findings, dnsmasq: &Result<UnitState>, caddy: &Result<UnitState>) {
+fn check_units(found: &mut Findings, facts: &Facts, pending: bool) {
     let unit = units::DNSMASQ;
-    let caddy = match caddy {
+    let caddy = match &facts.caddy {
         Ok(state) if !state.is_installed() => "not installed".to_owned(),
         Ok(state) => state.active.clone(),
         Err(_) => "in an unknown state".to_owned(),
@@ -420,7 +447,15 @@ fn check_units(found: &mut Findings, dnsmasq: &Result<UnitState>, caddy: &Result
         "{unit} is active and enabled; {} is {caddy}, which does not matter yet",
         units::CADDY
     ));
-    let state = match dnsmasq {
+    // It is not installed as a unit where somebody develops it.
+    let daemon = facts.daemon.as_ref().ok().filter(|d| d.is_installed());
+    if daemon.is_some_and(|daemon| !daemon.enabled) {
+        found.warn(
+            format!("{} does not start at boot", units::DAEMON),
+            format!("run `sudo systemctl enable {}`", units::DAEMON),
+        );
+    }
+    let state = match &facts.dnsmasq {
         Ok(state) => state,
         Err(error) => return found.unknown(error),
     };
@@ -435,14 +470,21 @@ fn check_units(found: &mut Findings, dnsmasq: &Result<UnitState>, caddy: &Result
         ),
         _ if state.is_active() => {
             if !state.enabled {
+                // The unit of the daemon wants it, so it may start at boot all the same.
                 found.warn(
-                    format!("{unit} is active, but does not start at boot"),
+                    format!("{unit} is active, but not enabled to start at boot by itself"),
                     format!("run `sudo systemctl enable {unit}`"),
                 );
             }
         }
         (_, "activating" | "deactivating") => {
             found.warn(format!("{unit} is {}", state.active), AGAIN);
+        }
+        (_, active) if pending => {
+            found.warn(
+                format!("{unit} is {active} while a configuration is being applied"),
+                AGAIN,
+            );
         }
         (_, "failed") => found.fail(
             format!("{unit} has failed"),
@@ -471,7 +513,8 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
     let node = &facts.status.node;
     let advertised = node.advertised_address.map(IpAddr::from);
     let (is_active, is_down) = facts.dnsmasq.as_ref().map_or((false, false), |state| {
-        let is_down = matches!(state.active.as_str(), "inactive" | "failed");
+        // To apply a configuration is to restart it.
+        let is_down = !pending && matches!(state.active.as_str(), "inactive" | "failed");
         (state.is_active(), is_down)
     });
     let is_needed = |ip: IpAddr| {
@@ -526,7 +569,7 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
         );
     }
     let may_be_dnsmasq = !is_down && answers.unwrap_or(is_active);
-    if !unseen.is_empty() && !may_be_dnsmasq {
+    if !unseen.is_empty() && !may_be_dnsmasq && (is_active || !pending) {
         let has_udp = unseen.iter().any(|h| h.socket.protocol == Protocol::Udp);
         let holders = list(&unseen);
         if is_down {
@@ -544,7 +587,10 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
 
     // The daemon can only send queries to 127.0.0.1, so for other devices it has to do with
     // looking at the sockets. Without a LAN address, the `address` check has the better message.
-    let lan = advertised.filter(|ip| !ip.is_loopback() && node.degraded_reason.is_none());
+    // An address that this machine does not have is up to that check, too.
+    let lan = advertised.filter(|ip| {
+        !ip.is_loopback() && node.degraded_reason.is_none() && has_address(facts) != Some(false)
+    });
     let is_open = |address: IpAddr| open.iter().any(|ip| ip.is_unspecified() || *ip == address);
     if is_active
         && !pending
@@ -569,9 +615,18 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
         format!("dnsmasq answers on 127.0.0.1:53{other_devices}")
     } else if unseen.is_empty() {
         "port 53 is held by dnsmasq".to_owned()
-    } else {
+    } else if is_active {
         "port 53 is in use, and dnsmasq is active".to_owned()
+    } else {
+        "port 53 is in use while dnsmasq is being restarted".to_owned()
     });
+}
+
+/// Whether this machine has the Advertised Address. `None` if either is unknown.
+fn has_address(facts: &Facts) -> Option<bool> {
+    let advertised = facts.status.node.advertised_address?;
+    let network = facts.network.as_ref().ok()?;
+    Some(network.addresses.iter().any(|a| a.address == advertised))
 }
 
 fn port_hint(udp: bool) -> String {
@@ -639,7 +694,6 @@ fn check_drop_in(
             "the drop-in is not the one applied last, and could not be restored",
             SEE_STATE,
         ),
-        _ if live.unproven => found.warn("a new drop-in is being applied", AGAIN),
         _ => found.fail(
             "something else changed the drop-in since it was applied",
             "put your own settings into /etc/dnsmasq.conf, and run `sudo dns-manager reload` to \
@@ -733,7 +787,7 @@ fn check_state(found: &mut Findings, status: &StatusSnapshot, paths: &Paths) {
             format!("revision {revision} is not applied: ")
         };
         found.fail(format!("{consequence}the last apply failed{cause}"), hint);
-    } else if is_pending(status) {
+    } else if is_unapplied(status) {
         found.warn(format!("revision {revision} is not applied yet"), AGAIN);
     }
 }
@@ -769,11 +823,17 @@ fn check_config(found: &mut Findings, facts: &Facts) {
 
     let inherits = running.dns.upstreams == Upstreams::Inherit;
     let settings = &files.dnsmasq;
+    let include = if settings.included {
+        ""
+    } else {
+        ", and no file that can be read includes the drop-in"
+    };
     for problem in &settings.unreadable {
         found.warn(
-            format!("the settings of dnsmasq could not be checked completely: {problem}"),
+            format!("the settings of dnsmasq could not be checked completely: {problem}{include}"),
             "let the user `dns-manager` read that file, or look there for `bind-interfaces`, \
-             `local-service`, `local-ttl`, and `no-resolv` yourself",
+             `local-service`, `local-ttl`, and `no-resolv` yourself; if nothing includes the drop-in, run \
+             `sudo dns-manager bootstrap`",
         );
     }
     if !settings.included && settings.unreadable.is_empty() {
@@ -822,7 +882,8 @@ fn check_config(found: &mut Findings, facts: &Facts) {
     }
 }
 
-fn check_address(found: &mut Findings, status: &StatusSnapshot) {
+fn check_address(found: &mut Findings, facts: &Facts) {
+    let status = &facts.status;
     let node = &status.node;
     let Some(address) = node.advertised_address else {
         return found.warn("no address is selected yet", AGAIN);
@@ -835,6 +896,17 @@ fn check_address(found: &mut Findings, status: &StatusSnapshot) {
             "connect this machine to the LAN, or set `network.advertised_interface`; if its \
              address is a different one afterwards, change the DNS server on the devices that use \
              the old one",
+        );
+    } else if has_address(facts) == Some(false) {
+        let hint = if facts.config.network.advertised_address.is_some() {
+            "correct `network.advertised_address`, unless another device passes on what it gets on \
+             that address; then check there that other devices can ask dnsmasq"
+        } else {
+            AGAIN
+        };
+        found.warn(
+            format!("this machine does not have the address {address}"),
+            hint,
         );
     }
     for warning in &status.warnings {

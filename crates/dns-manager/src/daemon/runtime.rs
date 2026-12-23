@@ -101,6 +101,7 @@ async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHand
         SyntaxCheck::new(limit),
         Verifier::new(limit),
     );
+    let network = Arc::new(KernelNetwork);
     let reconciler = Reconciler::new(Setup {
         version: env!("CARGO_PKG_VERSION").into(),
         config,
@@ -108,13 +109,14 @@ async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHand
         loaded,
         subsystems: vec![Arc::new(dns)],
         units: units.clone(),
-        network: Arc::new(KernelNetwork),
+        network: network.clone(),
         events: EventBus::default(),
     });
     let handle = reconciler.handle();
     let doctor = SharedDoctor::new(Doctor {
         paths: paths.clone(),
         units,
+        network,
         status: handle.status(),
         config: handle.config(),
         verifier: Verifier::new(Doctor::ANSWER_TIMEOUT),

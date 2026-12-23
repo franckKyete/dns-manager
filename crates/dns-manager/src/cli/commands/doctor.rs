@@ -3,15 +3,16 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use dns_manager_core::diagnostics::doctor::{Doctor, DoctorReport, Severity};
+use dns_manager_core::diagnostics::doctor::{DoctorReport, Severity};
 use dns_manager_core::error::ExitCategory;
 use dns_manager_core::paths::Paths;
 
 use crate::api;
 use crate::cli::{args::OutputArgs, client, output};
+use crate::daemon::doctor::SharedDoctor;
 
 pub fn run(args: &OutputArgs, paths: &Paths) -> ExitCode {
-    let reply = client::get_after(paths, api::DOCTOR, Doctor::RUN_LIMIT);
+    let reply = client::get_after(paths, api::DOCTOR, SharedDoctor::LIMIT);
     let report = reply.as_ref().ok().map(client::Reply::data::<DoctorReport>);
     let printed = output::reply(args.json, reply, describe);
     match report {

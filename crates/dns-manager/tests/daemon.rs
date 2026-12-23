@@ -379,7 +379,8 @@ fn doctor_reports_to_every_member() {
     };
     assert_eq!(check("units")["severity"], "warn");
     assert_eq!(check("state")["severity"], "fail");
-    assert_eq!(check("address")["severity"], "pass");
+    // No test machine has the configured address, which is from a documentation range.
+    assert_eq!(check("address")["severity"], "warn");
 
     let output = host.as_user(&["doctor"]);
     assert_eq!(output.status.code(), Some(5), "{output:?}");

@@ -2,7 +2,7 @@
 
 mod access;
 mod control;
-mod doctor;
+pub mod doctor;
 mod logging;
 mod notify;
 mod reload;

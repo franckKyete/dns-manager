@@ -18,7 +18,9 @@ use dns_manager_core::dns::render::{DropIn, Forwarding};
 use dns_manager_core::dns::verify::Verifier;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::SubsystemId;
+use dns_manager_core::net::{AddressInfo, NetworkSnapshot};
 use dns_manager_core::paths::Paths;
+use dns_manager_core::reconcile::NetworkSource;
 use dns_manager_core::reconcile::pipeline::Artifact;
 use dns_manager_core::service::testing::FakeUnits;
 use dns_manager_core::service::traits::{UnitController, UnitState, UnitStateChange};
@@ -81,6 +83,31 @@ async fn closed_port() -> SocketAddr {
     socket.local_addr().unwrap()
 }
 
+struct Network(NetworkSnapshot);
+
+#[async_trait]
+impl NetworkSource for Network {
+    async fn capture(&self) -> Result<NetworkSnapshot> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A machine with these addresses.
+fn network(addresses: &[Ipv4Addr]) -> Arc<dyn NetworkSource> {
+    let addresses = addresses.iter().map(|address| AddressInfo {
+        link: 2,
+        address: *address,
+        secondary: false,
+        tentative: false,
+        deprecated: false,
+        local_scope: false,
+    });
+    Arc::new(Network(NetworkSnapshot {
+        addresses: addresses.collect(),
+        ..NetworkSnapshot::default()
+    }))
+}
+
 /// A host on which everything is as it should be, until a test breaks it.
 struct Host {
     root: tempfile::TempDir,
@@ -101,12 +128,14 @@ impl Host {
             units::DNSMASQ,
             units::CADDY,
             units::RESOLVED,
+            units::DAEMON,
         ]));
         let verifier = Verifier::with_server(dns_server().await, Doctor::ANSWER_TIMEOUT);
         let mut host = Self {
             doctor: Doctor {
                 paths,
                 units: units.clone(),
+                network: network(&[ADDRESS]),
                 status: status.subscribe(),
                 config: config.subscribe(),
                 verifier,
@@ -293,7 +322,7 @@ async fn the_report_of_a_broken_host_is_stable() {
         json!({
             "id": "units",
             "severity": "warn",
-            "summary": "dnsmasq.service is active, but does not start at boot",
+            "summary": "dnsmasq.service is active, but not enabled to start at boot by itself",
             "hint": "run `sudo systemctl enable dnsmasq.service`",
         })
     );
@@ -368,6 +397,14 @@ async fn units() {
         host.unit(unit, load, active, true);
         assert_check(&host.check("units").await, severity, summary, hint);
     }
+
+    host.unit(unit, "loaded", "active", true);
+    host.unit(units::DAEMON, "loaded", "active", false);
+    let check = host.check("units").await;
+    let summary = "dns-manager.service does not start at boot";
+    assert_check(&check, Warn, summary, "systemctl enable dns-manager");
+    host.unit(units::DAEMON, "not-found", "inactive", false);
+    assert_eq!(host.check("units").await.severity, Pass);
 
     let error = DaemonError::new(ErrorCode::DaemonUnreachable, "no system bus");
     host.units.fail_next_query(unit, error);
@@ -503,6 +540,55 @@ async fn a_dnsmasq_that_only_this_machine_can_reach() {
 }
 
 #[tokio::test]
+async fn an_address_that_this_machine_does_not_have() {
+    let mut host = Host::healthy().await;
+    host.doctor.network = network(&[]);
+    // It just went away, and the daemon has yet to notice.
+    host.listen(&[(LOCALHOST, 7)], &[(LOCALHOST, 9)]);
+    let report = host.report().await;
+    assert_eq!(report.severity, Warn);
+    let summary = "does not have the address 192.0.2.42";
+    assert_check(&find(&report, "address"), Warn, summary, "again");
+    assert_eq!(find(&report, "port-53").severity, Pass);
+
+    // The address of a router that passes queries on.
+    host.run_config(&format!("network.advertised_address = \"{ADDRESS}\"\n"));
+    let check = host.check("address").await;
+    assert_check(&check, Warn, summary, "network.advertised_address");
+}
+
+#[tokio::test(start_paused = true)]
+async fn applying_the_same_revision_again_is_no_fault() {
+    let mut host = Host::healthy().await;
+    host.doctor.verifier = Verifier::with_server(closed_port().await, Doctor::ANSWER_TIMEOUT);
+    let marker = host.path("/etc/dnsmasq.d/dns-manager/.unproven");
+    for active in ["inactive", "failed", "activating"] {
+        host.unit(units::DNSMASQ, "loaded", active, true);
+        // The marker appears only after the first look has begun.
+        let to = marker.clone();
+        let mut doctor = host.doctor.clone();
+        doctor.units = Arc::new(MovingHost {
+            units: host.units.clone(),
+            changes: Mutex::new(vec![Box::new(move || fs::write(to, "").unwrap())]),
+        });
+        let report = doctor.run().await;
+        assert_eq!(report.severity, Warn, "{active}: {report:?}");
+        assert_eq!(find(&report, "port-53").severity, Pass, "{active}");
+        let check = find(&report, "units");
+        assert_check(&check, Warn, active, "again");
+    }
+    // The run ended, and dnsmasq did not come up.
+    host.facts(|facts| {
+        let error = DaemonError::new(ErrorCode::ApplyFailed, "bad option");
+        facts.record_failed(DNS, error, false);
+    });
+    host.unit(units::DNSMASQ, "loaded", "failed", true);
+    let report = host.report().await;
+    assert_eq!(find(&report, "units").severity, Fail);
+    assert_eq!(find(&report, "port-53").severity, Fail);
+}
+
+#[tokio::test]
 async fn the_report_can_be_made_in_a_task() {
     let host = Host::healthy().await;
     let doctor = host.doctor.clone();
@@ -510,28 +596,22 @@ async fn the_report_can_be_made_in_a_task() {
     assert_eq!(report.unwrap().severity, Pass);
 }
 
-/// Units that look healthy, and an address that changes whenever the doctor asks about dnsmasq.
+type Change = Box<dyn FnOnce() + Send>;
+
+/// A host on which something changes whenever the doctor asks about dnsmasq.
 struct MovingHost {
     units: Arc<FakeUnits>,
-    status: Mutex<StatusPublisher>,
-    /// Taken one by one, from the end.
-    addresses: Mutex<Vec<Ipv4Addr>>,
+    /// Made one by one, from the end.
+    changes: Mutex<Vec<Change>>,
 }
 
 #[async_trait]
 impl UnitController for MovingHost {
     async fn unit_state(&self, unit: &str) -> Result<UnitState> {
         if unit == units::DNSMASQ
-            && let Some(address) = self.addresses.lock().unwrap().pop()
+            && let Some(change) = self.changes.lock().unwrap().pop()
         {
-            self.status.lock().unwrap().update(|facts| {
-                facts.set_address(AddressFacts {
-                    address,
-                    reason: "default-route interface enp3s0".into(),
-                    degraded: None,
-                    notice: None,
-                });
-            });
+            change();
         }
         self.units.unit_state(unit).await
     }
@@ -580,11 +660,24 @@ async fn a_change_during_the_checks_is_no_fault() {
                 notice: None,
             });
         });
+        let status = Arc::new(Mutex::new(host.status));
+        let change_to = |address| -> Change {
+            let status = status.clone();
+            Box::new(move || {
+                status.lock().unwrap().update(|facts| {
+                    facts.set_address(AddressFacts {
+                        address,
+                        reason: "default-route interface enp3s0".into(),
+                        degraded: None,
+                        notice: None,
+                    });
+                });
+            })
+        };
         let mut doctor = host.doctor.clone();
         doctor.units = Arc::new(MovingHost {
             units: host.units.clone(),
-            status: Mutex::new(host.status),
-            addresses: Mutex::new(addresses),
+            changes: Mutex::new(addresses.into_iter().map(change_to).collect()),
         });
         let report = doctor.run().await;
         let check = find(&report, "dns-answers");
@@ -765,7 +858,13 @@ async fn the_configuration_of_dnsmasq() {
     assert!(check.summary.contains("/etc/dnsmasq.conf:2"), "{check:?}");
     assert!(!check.summary.contains("does not include"), "{check:?}");
     host.write(file, &format!("{INCLUDE}conf-dir=/etc/loop.conf\n"));
-    assert_check(&host.check("config").await, Warn, summary, "");
+    let check = host.check("config").await;
+    assert_check(&check, Warn, summary, "");
+    assert!(!check.summary.contains("includes the drop-in"), "{check:?}");
+    host.write(file, "conf-file=/etc/loop.conf\n");
+    let check = host.check("config").await;
+    let summary = "no file that can be read includes the drop-in";
+    assert_check(&check, Warn, summary, "sudo dns-manager bootstrap");
 
     for option in ["bind-interfaces", "local-service", "local-ttl=5"] {
         host.write(file, &format!("{INCLUDE}{option}\n"));
