@@ -12,9 +12,10 @@ use crate::config::NetworkConfig;
 pub struct Selection {
     pub address: Ipv4Addr,
     pub reason: SelectionReason,
-    /// What is wrong with the selection: other devices cannot reach the address, or it is not
-    /// from the interface the administrator configured.
+    /// Set exactly when the address is loopback, so other devices cannot use it.
     pub degraded: Option<String>,
+    /// A problem with the configured interface, whatever address was chosen in the end.
+    pub notice: Option<String>,
 }
 
 /// The rule that produced an address. Displays as the text that status and doctor show.
@@ -43,15 +44,11 @@ const NO_LAN_ADDRESS: &str = "no LAN address";
 
 /// Selects the Advertised Address by the priorities of ADR-0004.
 ///
-/// If the configured interface has no usable address, the automatic rules apply and `degraded`
-/// says so.
+/// If the configured interface has no usable address, the automatic rules apply and `notice` says
+/// so.
 pub fn select(snapshot: &NetworkSnapshot, config: &NetworkConfig) -> Selection {
     if let Some(address) = config.advertised_address {
-        return Selection {
-            address,
-            reason: SelectionReason::ConfiguredOverride,
-            degraded: None,
-        };
+        return configured(address, None);
     }
     let Some(name) = &config.advertised_interface else {
         return select_automatically(snapshot, config);
@@ -60,12 +57,20 @@ pub fn select(snapshot: &NetworkSnapshot, config: &NetworkConfig) -> Selection {
         Ok(selection) => selection,
         Err(problem) => {
             let mut selection = select_automatically(snapshot, config);
-            selection.degraded = Some(match selection.degraded {
-                Some(degraded) => format!("{degraded}; {problem}"),
-                None => problem,
-            });
+            selection.notice = Some(problem);
             selection
         }
+    }
+}
+
+fn configured(address: Ipv4Addr, notice: Option<String>) -> Selection {
+    Selection {
+        address,
+        reason: SelectionReason::ConfiguredOverride,
+        degraded: address
+            .is_loopback()
+            .then(|| format!("configured address {address} is loopback")),
+        notice,
     }
 }
 
@@ -84,11 +89,8 @@ fn configured_interface(snapshot: &NetworkSnapshot, name: &str) -> Result<Select
         link.loopback || is_lan_address(address)
     })
     .ok_or_else(|| format!("configured interface {name} has no usable IPv4 address"))?;
-    Ok(Selection {
-        address,
-        reason: SelectionReason::ConfiguredOverride,
-        degraded: (!link.carrier).then(|| format!("configured interface {name} has no carrier")),
-    })
+    let notice = (!link.carrier).then(|| format!("configured interface {name} has no carrier"));
+    Ok(configured(address, notice))
 }
 
 fn select_automatically(snapshot: &NetworkSnapshot, config: &NetworkConfig) -> Selection {
@@ -120,6 +122,7 @@ fn select_automatically(snapshot: &NetworkSnapshot, config: &NetworkConfig) -> S
         address,
         reason,
         degraded,
+        notice: None,
     }
 }
 

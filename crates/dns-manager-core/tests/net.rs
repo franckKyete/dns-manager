@@ -102,28 +102,34 @@ impl Machine {
         self.selects_with(&NetworkConfig::default(), address, reason, None);
     }
 
+    /// Expects an address that other devices can use, with the given notice.
     #[track_caller]
     fn selects_with(
         &self,
         config: &NetworkConfig,
         address: &str,
         reason: &str,
-        degraded: Option<&str>,
+        notice: Option<&str>,
     ) {
         let selection = select(&self.0, config);
         assert_eq!(selection.reason.to_string(), reason);
         assert_eq!(selection.address, address.parse::<Ipv4Addr>().unwrap());
-        assert_eq!(selection.degraded.as_deref(), degraded);
+        assert_eq!(selection.degraded, None);
+        assert_eq!(selection.notice.as_deref(), notice);
     }
 
     #[track_caller]
     fn is_offline(&self) {
-        self.selects_with(
-            &NetworkConfig::default(),
-            "127.0.0.1",
-            "degraded: no LAN address",
-            Some("no LAN address"),
-        );
+        self.is_offline_with(&NetworkConfig::default(), None);
+    }
+
+    #[track_caller]
+    fn is_offline_with(&self, config: &NetworkConfig, notice: Option<&str>) {
+        let selection = select(&self.0, config);
+        assert_eq!(selection.reason.to_string(), "degraded: no LAN address");
+        assert_eq!(selection.address, Ipv4Addr::LOCALHOST);
+        assert_eq!(selection.degraded.as_deref(), Some("no LAN address"));
+        assert_eq!(selection.notice.as_deref(), notice);
     }
 }
 
@@ -223,13 +229,21 @@ fn explicit_interface_may_be_virtual_and_excluded() {
 }
 
 #[test]
-fn explicit_loopback_is_a_deliberate_choice() {
-    laptop().selects_with(
-        &on_interface("lo"),
-        "127.0.0.1",
-        "configured override",
-        None,
-    );
+fn explicit_loopback_is_kept_but_degraded() {
+    let address = NetworkConfig {
+        advertised_address: Some(Ipv4Addr::LOCALHOST),
+        ..NetworkConfig::default()
+    };
+    for config in [on_interface("lo"), address] {
+        let selection = select(&laptop().0, &config);
+        assert_eq!(selection.address, Ipv4Addr::LOCALHOST);
+        assert_eq!(selection.reason.to_string(), "configured override");
+        assert_eq!(
+            selection.degraded.as_deref(),
+            Some("configured address 127.0.0.1 is loopback")
+        );
+        assert_eq!(selection.notice, None);
+    }
 }
 
 #[test]
@@ -273,11 +287,9 @@ fn an_unusable_explicit_interface_falls_back_visibly() {
 
 #[test]
 fn an_unusable_explicit_interface_is_named_when_offline_too() {
-    Machine::new().selects_with(
+    Machine::new().is_offline_with(
         &on_interface("eth9"),
-        "127.0.0.1",
-        "degraded: no LAN address",
-        Some("no LAN address; configured interface eth9 does not exist"),
+        Some("configured interface eth9 does not exist"),
     );
 }
 
