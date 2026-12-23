@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/dns-manager-core", "crates/dns-manager"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/franckKyete/dns-manager"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+print_stdout = "warn"
+print_stderr = "warn"
+dbg_macro = "warn"
