@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::paths::Paths;
+use crate::reconcile::pipeline::Artifact;
 
 const FILE_NAME: &str = "dns-manager.conf";
 /// dnsmasq reads the files as its own user.
@@ -24,6 +25,9 @@ const DIR_MODE: u32 = 0o755;
 ///
 /// They share one filesystem, so a swap is a rename. dnsmasq includes only `*.conf` directly in
 /// the directory, so it sees the live file alone.
+///
+/// The previous file changes only once a new one is verified. So while the two differ, the live
+/// file is unproven, for example because the daemon stopped in the middle of an apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropInFiles {
     dir: PathBuf,
@@ -49,16 +53,94 @@ impl DropInFiles {
     /// Writes a new generation next to the live file, durably, and returns its path.
     ///
     /// Discards whatever an earlier run left staged. Also makes sure the directory of
-    /// [`previous`](Self::previous) exists, so that the swap needs nothing but renames.
+    /// [`previous`](Self::previous) exists.
     pub fn stage(&self, contents: &str) -> Result<PathBuf> {
         let staging = self.staging_dir();
-        let staged = staging.join(format!("{FILE_NAME}.{}", Uuid::new_v4()));
+        let staged = self.staged(contents);
         create_dir(&self.previous_dir())
             .and_then(|()| create_dir(&staging))
             .and_then(|()| clear(&staging))
-            .and_then(|()| write_new(&staged, contents))
+            .and_then(|()| write_new(&staged, contents.as_bytes()))
             .map_err(|error| self.stage_error(&error))?;
         Ok(staged)
+    }
+
+    /// Whether `contents` are both live and known to be good.
+    fn is_committed(&self, contents: &str) -> Result<bool> {
+        let holds = |path: &Path| -> Result<bool> {
+            let found = read(path).map_err(|error| failed("read", path, &error))?;
+            Ok(found.is_some_and(|found| found == contents.as_bytes()))
+        };
+        Ok(holds(&self.live())? && holds(&self.previous())?)
+    }
+
+    /// Replaces the live file with the staged `contents`, durably. There is a complete live file at
+    /// every moment.
+    fn swap(&self, contents: &str) -> Result<()> {
+        let live = self.live();
+        self.keep_first()
+            .and_then(|()| fs::rename(self.staged(contents), &live))
+            .and_then(|()| sync_dir(&self.dir))
+            .map_err(|error| failed("replace", &live, &error))
+    }
+
+    /// Without a previous file, the live one, such as the one from bootstrap, is all there is to
+    /// go back to.
+    fn keep_first(&self) -> io::Result<()> {
+        if read(&self.previous())?.is_some() {
+            return Ok(());
+        }
+        match read(&self.live())? {
+            Some(live) => self.replace_previous(&live),
+            None => Ok(()),
+        }
+    }
+
+    /// Makes `contents` the file to go back to, durably.
+    fn commit(&self, contents: &str) -> Result<()> {
+        self.replace_previous(contents.as_bytes())
+            .map_err(|error| failed("replace", &self.previous(), &error))
+    }
+
+    /// Puts the previous file into place again, durably, and returns its contents. If there is
+    /// none, removes the live file.
+    fn restore(&self) -> Result<String> {
+        let live = self.live();
+        let previous = match fs::read_to_string(self.previous()) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(failed("read", &self.previous(), &error)),
+        };
+        match &previous {
+            Some(contents) => self.replace(&live, contents.as_bytes()),
+            None => match fs::remove_file(&live) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+        }
+        .and_then(|()| sync_dir(&self.dir))
+        .map_err(|error| failed("restore", &live, &error))?;
+        Ok(previous.unwrap_or_default())
+    }
+
+    fn replace_previous(&self, contents: &[u8]) -> io::Result<()> {
+        self.replace(&self.previous(), contents)?;
+        sync_dir(&self.previous_dir())
+    }
+
+    /// Copies rather than links, so that an edit of one generation in place spares the other.
+    fn replace(&self, target: &Path, contents: &[u8]) -> io::Result<()> {
+        let copy = self
+            .staging_dir()
+            .join(format!("{FILE_NAME}.{}", Uuid::new_v4()));
+        write_new(&copy, contents)?;
+        fs::rename(copy, target)
+    }
+
+    /// The name follows from the contents, so a swap can only pick up the file that was checked.
+    fn staged(&self, contents: &str) -> PathBuf {
+        let hash = Artifact::new(contents).hash();
+        self.staging_dir().join(format!("{FILE_NAME}.{hash}"))
     }
 
     fn previous_dir(&self) -> PathBuf {
@@ -100,13 +182,34 @@ fn clear(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_new(path: &Path, contents: &str) -> io::Result<()> {
+fn write_new(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file: File = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(FILE_MODE)
         .open(path)?;
     file.set_permissions(Permissions::from_mode(FILE_MODE))?;
-    file.write_all(contents.as_bytes())?;
+    file.write_all(contents)?;
     file.sync_all()
+}
+
+/// Makes the renames in `dir` survive a power loss.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// The bytes of a file, or `None` if it does not exist.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn failed(action: &str, path: &Path, error: &io::Error) -> DaemonError {
+    DaemonError::new(
+        ErrorCode::ApplyFailed,
+        format!("cannot {action} {}: {error}", path.display()),
+    )
 }

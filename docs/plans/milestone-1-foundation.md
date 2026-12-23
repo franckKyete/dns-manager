@@ -324,14 +324,14 @@ address=/myapp.test/192.168.1.42
 
 ### 7.3 Pipeline
 
-1. **Plan** — render the byte buffer from desired state; if its SHA-256 equals `applied.dns.artifact_hash` and the unit is active, skip.
+1. **Plan** — render the byte buffer from desired state; if the live file and `.prev/` both hold it, the unit is active, and step 7 succeeds, skip. The comparison is with the files, so drift is repaired, and an apply that was cut off is finished because `.prev/` still differs.
 2. **Render** — write to `.staging/dns-manager.conf.<id>`.
 3. **Validate** — `dnsmasq --test --conf-file=<staged>`; non-zero exit aborts before any swap.
-4. **Swap** — move the live file into `.prev/`, rename the staged file into place.
+4. **Swap** — rename the staged file over the live one. `.prev/` already holds the last known good file; only if it is empty, the live file is copied there first.
 5. **Validate the whole config** — `dnsmasq --test` against `/etc/dnsmasq.conf`; failure rolls back before touching the service.
 6. **Apply** — `RestartUnit("dnsmasq.service", "replace")` with job tracking (wildcard address lines are not re-read on reload, so restart is required).
 7. **Verify** — for each zone, hickory query `probe.<zone>` against `127.0.0.1:53`: A equals the advertised address, AAAA is empty, TTL within tolerance.
-8. **Commit or roll back** — on success record `applied.dns = { revision, artifact_hash, result }`; on failure restore `.prev/`, restart, re-verify, emit `rolled-back`, mark the subsystem failed.
+8. **Commit or roll back** — on success copy the live file to `.prev/` and record `applied.dns = { revision, artifact_hash, result }`; on failure restore `.prev/`, restart, re-verify, emit `rolled-back`, mark the subsystem failed.
 
 Restart blips are expected to be sub-second; clients retry.
 
@@ -355,18 +355,21 @@ Restart blips are expected to be sub-second; clients retry.
 
 ```rust
 #[async_trait]
-pub trait Subsystem {
+pub trait Subsystem: Send + Sync {
     fn id(&self) -> SubsystemId;
-    async fn render(&self, desired: &DesiredState) -> Result<ArtifactSet>;
-    async fn validate(&self, artifacts: &ArtifactSet) -> Result<()>;
-    async fn swap(&self, artifacts: &ArtifactSet) -> Result<()>;
+    async fn render(&self, desired: &DesiredState) -> Result<Artifact>;
+    async fn is_current(&self, artifact: &Artifact) -> Result<bool>;
+    async fn validate(&self, artifact: &Artifact) -> Result<()>;
+    async fn swap(&self, artifact: &Artifact) -> Result<()>;
+    async fn check_live(&self) -> Result<()>;
     async fn apply(&self) -> Result<()>;
-    async fn verify(&self) -> Result<()>;
-    async fn rollback(&self) -> Result<()>;
+    async fn verify(&self, artifact: &Artifact) -> Result<()>;
+    async fn commit(&self, artifact: &Artifact) -> Result<()>;
+    async fn restore(&self) -> Result<Artifact>;
 }
 ```
 
-`Pipeline::run` implements the seven steps once, including "skip when hash matches", rollback bookkeeping, revision recording, and events. The DNS manager is the first implementation; the proxy manager in M2 reuses it unchanged.
+`pipeline::run` implements the sequence once, including "skip when current" and the rollback (`restore`, then `apply` and `verify` if the service was touched). It returns what happened; the reconciler records the revision and emits the events. The DNS manager is the first implementation; the proxy manager in M2 reuses it unchanged.
 
 ### 8.4 Audit
 
