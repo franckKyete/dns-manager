@@ -27,5 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check the integration suite, which only runs on request
+        run: cargo clippy -p dns-manager --all-targets --features integration --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
