@@ -9,19 +9,22 @@ use std::path::{Path, PathBuf};
 
 use super::dnsmasq_conf::{AdminConfig, ConfigFile, Includes, config_files, neighbours, option};
 use super::{Host, Target};
-use crate::config::{self, Config, Upstreams};
+use crate::config::{self, Config, ConfigError, Upstreams};
+use crate::diagnostics::port_53;
 use crate::diagnostics::port_owner::{self, PortHolder};
 use crate::domain::hostname::Hostname;
 use crate::error::{DaemonError, Result};
-use crate::net::{NetworkSnapshot, candidates};
+use crate::net::{NetworkSnapshot, candidates, select};
 use crate::paths::Paths;
 use crate::service::traits::UnitState;
 use crate::service::units;
 
 #[derive(Debug)]
 pub struct Inspection {
+    /// `config.toml`, without which the daemon does not start.
+    pub config: std::result::Result<Config, ConfigError>,
     pub packages: Vec<Package>,
-    /// The managed units and the host resolver.
+    /// The daemon, the managed units, and the host resolver.
     pub units: Vec<(&'static str, Result<UnitState>)>,
     pub port_53: Vec<PortHolder>,
     /// Where `/etc/resolv.conf` points. `None` if it is no link.
@@ -117,7 +120,13 @@ impl ConfFile {
 /// What cannot be found out becomes a warning, so that it does not hide the rest.
 pub async fn inspect(host: &Host) -> Result<Inspection> {
     let mut warnings = Vec::new();
-    let config = read_config(&host.paths, &mut warnings);
+    let loaded = config::load(&host.paths.config_file);
+    let config = loaded.as_ref().ok().cloned().unwrap_or_default();
+    if let Err(error) = &loaded {
+        warnings.push(format!(
+            "no usable configuration, so its zones are unknown: {error}"
+        ));
+    }
     let zones: Vec<_> = config.zones.iter().map(|zone| &zone.name).collect();
     let dnsmasq_conf = ConfFile::read(host)?;
     let contents = dnsmasq_conf.contents.as_deref().unwrap_or_default();
@@ -131,7 +140,9 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         ));
     }
 
-    let AdminConfig { files, unreadable } = config_files(&host.paths);
+    let AdminConfig {
+        files, unreadable, ..
+    } = config_files(&host.paths);
     warnings.extend(unreadable);
     if config.dns.upstreams == Upstreams::Inherit
         && let Some(problem) = no_resolv(&files)
@@ -142,28 +153,36 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
     }
 
     let mut unit_states = Vec::new();
-    for unit in [units::DNSMASQ, units::CADDY, units::RESOLVED] {
+    for unit in [units::DAEMON, units::DNSMASQ, units::CADDY, units::RESOLVED] {
         unit_states.push((unit, host.units.unit_state(unit).await));
     }
-    let port_53 = port_owner::holders(&host.paths.host("/proc"), 53).unwrap_or_else(|error| {
+    let holders = port_owner::holders(&host.paths.host("/proc"), 53).unwrap_or_else(|error| {
         warnings.push(format!("cannot find out who uses port 53: {error}"));
         Vec::new()
     });
-    let interfaces = match NetworkSnapshot::capture().await {
-        Ok(snapshot) => candidates(&snapshot, &config.network)
-            .into_iter()
-            .map(|link| link.name.clone())
-            .collect(),
-        Err(error) => {
-            warnings.push(error.message);
-            Vec::new()
-        }
-    };
+    let snapshot = NetworkSnapshot::capture().await.unwrap_or_else(|error| {
+        warnings.push(error.message);
+        NetworkSnapshot::default()
+    });
+    let interfaces = candidates(&snapshot, &config.network)
+        .into_iter()
+        .map(|link| link.name.clone())
+        .collect();
+    let dnsmasq_runs = unit_states.iter().any(|(unit, state)| {
+        *unit == units::DNSMASQ && state.as_ref().is_ok_and(UnitState::is_active)
+    });
+    let address = select(&snapshot, &config.network).address;
+    warnings.extend(port_53::start_warning(
+        &holders,
+        Some(address),
+        dnsmasq_runs,
+    ));
 
     Ok(Inspection {
+        config: loaded,
         packages: packages(&host.paths),
         units: unit_states,
-        port_53,
+        port_53: holders,
         resolv_conf: fs::read_link(host.paths.host("/etc/resolv.conf")).ok(),
         caddy_admin: fs::read_to_string(host.paths.host("/etc/caddy/Caddyfile"))
             .ok()
@@ -179,11 +198,11 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
 /// How the administrator's dnsmasq configuration gets along with the drop-in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsmasqSettings {
-    /// Whether dnsmasq reads the Managed Directory.
+    /// Whether dnsmasq reads the live drop-in.
     pub included: bool,
     /// Settings that make dnsmasq reject the drop-in.
     pub conflicts: Vec<Conflict>,
-    /// Says where `no-resolv` is set, which makes dnsmasq ignore inherited upstreams.
+    /// Says where `no-resolv` is set, which makes dnsmasq ignore inherited DNS Upstreams.
     pub no_resolv: Option<String>,
     /// Says which files could not be read, and why. They can hold anything of the above.
     pub unreadable: Vec<String>,
@@ -191,9 +210,13 @@ pub struct DnsmasqSettings {
 
 /// Reads `/etc/dnsmasq.conf` and what it includes.
 pub fn dnsmasq_settings(paths: &Paths) -> DnsmasqSettings {
-    let AdminConfig { files, unreadable } = config_files(paths);
+    let AdminConfig {
+        files,
+        included,
+        unreadable,
+    } = config_files(paths);
     DnsmasqSettings {
-        included: files.iter().any(ConfigFile::includes_managed_dir),
+        included,
         conflicts: find_conflicts(&files),
         no_resolv: no_resolv(&files),
         unreadable,
@@ -203,19 +226,9 @@ pub fn dnsmasq_settings(paths: &Paths) -> DnsmasqSettings {
 fn no_resolv(files: &[ConfigFile]) -> Option<String> {
     let (file, line) = find_option(files, "no-resolv").next()?;
     Some(format!(
-        "{}:{line} sets `no-resolv`, so dnsmasq ignores the inherited upstreams",
+        "{}:{line} sets `no-resolv`, so dnsmasq ignores the inherited DNS Upstreams",
         file.display()
     ))
-}
-
-/// The daemon's configuration, or the defaults with a warning if there is none that is valid.
-fn read_config(paths: &Paths, warnings: &mut Vec<String>) -> Config {
-    config::load(&paths.config_file).unwrap_or_else(|error| {
-        warnings.push(format!(
-            "no usable configuration, so its zones are unknown: {error}"
-        ));
-        Config::default()
-    })
 }
 
 /// The packages the daemon works with, and whether they are installed.

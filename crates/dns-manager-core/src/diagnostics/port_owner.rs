@@ -49,6 +49,22 @@ pub struct PortHolder {
     pub processes: Vec<Process>,
 }
 
+impl fmt::Display for PortHolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { socket, processes } = self;
+        if processes.is_empty() {
+            write!(f, "a process that only root can see (uid {})", socket.uid)?;
+        }
+        for (index, process) in processes.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            // The process chose its name, which may contain anything.
+            let name = process.name.escape_debug();
+            write!(f, "{separator}{name} (pid {})", process.pid)?;
+        }
+        write!(f, " on {} {}", socket.protocol, socket.address)
+    }
+}
+
 /// Everything that listens on `port`, sorted by protocol and address.
 ///
 /// `proc` is the mount point of procfs. Processes are looked up as far as privileges allow.
@@ -84,7 +100,7 @@ pub fn holders(proc: &Path, port: u16) -> io::Result<Vec<PortHolder>> {
 /// Parses `/proc/net/{udp,udp6,tcp,tcp6}` and keeps the sockets that listen.
 ///
 /// A UDP socket listens unless it is connected to one peer. Lines that make no sense are skipped.
-pub fn parse_table(text: &str, protocol: Protocol) -> Vec<ListeningSocket> {
+fn parse_table(text: &str, protocol: Protocol) -> Vec<ListeningSocket> {
     let listening = match protocol {
         Protocol::Udp => "07",
         Protocol::Tcp => "0A",

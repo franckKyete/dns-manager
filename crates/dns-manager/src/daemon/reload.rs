@@ -1,10 +1,11 @@
 //! Reloading `config.toml`, for the signal and for the control socket alike.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use dns_manager_core::config::{self, Config};
+use dns_manager_core::dns::render::Forwarding;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
+use dns_manager_core::paths::Paths;
 use dns_manager_core::reconcile::ReconcilerHandle;
 use tokio::sync::Mutex;
 use tokio::task::spawn_blocking;
@@ -17,7 +18,7 @@ use crate::api::ReloadReport;
 pub struct Reloader(Arc<Inner>);
 
 struct Inner {
-    file: PathBuf,
+    paths: Paths,
     /// Some settings are only read when the daemon starts.
     started_with: Arc<Config>,
     reconciler: ReconcilerHandle,
@@ -25,10 +26,10 @@ struct Inner {
 }
 
 impl Reloader {
-    pub fn new(file: PathBuf, reconciler: ReconcilerHandle) -> Self {
+    pub fn new(paths: Paths, reconciler: ReconcilerHandle) -> Self {
         let started_with = reconciler.config().borrow().clone();
         Self(Arc::new(Inner {
-            file,
+            paths,
             started_with,
             reconciler,
             turn: Mutex::default(),
@@ -54,8 +55,8 @@ impl Reloader {
 
 impl Inner {
     async fn replace(&self) -> Result<ReloadReport> {
-        let file = self.file.clone();
-        let candidate = spawn_blocking(move || config::load(&file))
+        let paths = self.paths.clone();
+        let candidate = spawn_blocking(move || load(&paths))
             .await
             .map_err(|_| interrupted())?;
         let running = self.reconciler.config();
@@ -79,14 +80,25 @@ impl Inner {
 
     fn explain(&self, error: DaemonError) -> DaemonError {
         if error.code == ErrorCode::InvalidConfig {
-            error.with_hint(format!(
-                "the previous configuration is still in use; correct {} and reload again",
-                self.file.display()
-            ))
+            let cause = error.hint.as_ref().map(|hint| format!("{hint}; "));
+            let hint = format!(
+                "{}the previous configuration is still in use; correct {} and reload again",
+                cause.unwrap_or_default(),
+                self.paths.config_file.display()
+            );
+            error.with_hint(hint)
         } else {
             error
         }
     }
+}
+
+/// Also checks what depends on the host. The start leaves that to the first apply instead, because at
+/// boot the file with the inherited servers may appear only after the daemon.
+fn load(paths: &Paths) -> Result<Config> {
+    let config = config::load(&paths.config_file)?;
+    Forwarding::resolve(&config.dns.upstreams, paths)?;
+    Ok(config)
 }
 
 fn needs_restart(started_with: &Config, now: &Config) -> Vec<String> {

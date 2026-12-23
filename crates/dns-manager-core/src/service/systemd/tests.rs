@@ -279,7 +279,8 @@ impl FakeSystemd {
             shared,
             units: SystemdUnits {
                 bus: Bus::Peer(format!("unix:path={}", socket.display())),
-                apply_timeout: APPLY_TIMEOUT,
+                timeout: APPLY_TIMEOUT,
+                timeout_setting: None,
             },
             _directory: directory,
         }
@@ -417,7 +418,8 @@ async fn a_peer_that_never_answers_times_out() {
     let _listener = UnixListener::bind(&socket).unwrap();
     let units = SystemdUnits {
         bus: Bus::Peer(format!("unix:path={}", socket.display())),
-        apply_timeout: APPLY_TIMEOUT,
+        timeout: APPLY_TIMEOUT,
+        timeout_setting: None,
     };
     assert_eq!(
         units.unit_state(DNSMASQ).await.unwrap_err().code,
@@ -428,6 +430,16 @@ async fn a_peer_that_never_answers_times_out() {
         ErrorCode::Timeout
     );
     assert_eq!(units.watch().await.err().unwrap().code, ErrorCode::Timeout);
+
+    // Only the daemon has a setting for this.
+    let hint = units.start(DNSMASQ).await.unwrap_err().hint.unwrap();
+    assert!(!hint.contains("raise"), "{hint}");
+    let units = SystemdUnits {
+        timeout_setting: SystemdUnits::new(APPLY_TIMEOUT).timeout_setting,
+        ..units
+    };
+    let hint = units.start(DNSMASQ).await.unwrap_err().hint.unwrap();
+    assert!(hint.contains("raise `lifecycle.apply_timeout`"), "{hint}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -447,7 +459,8 @@ async fn a_lost_connection_is_an_error_and_the_next_action_reconnects() {
 async fn no_bus_is_unreachable() {
     let units = SystemdUnits {
         bus: Bus::Peer("unix:path=/nonexistent/bus".to_owned()),
-        apply_timeout: APPLY_TIMEOUT,
+        timeout: APPLY_TIMEOUT,
+        timeout_setting: None,
     };
     for error in [
         units.unit_state(DNSMASQ).await.unwrap_err(),

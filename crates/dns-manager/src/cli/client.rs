@@ -3,6 +3,7 @@
 use std::io::ErrorKind;
 use std::time::Duration;
 
+use dns_manager_core::accounts;
 use dns_manager_core::config;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::paths::Paths;
@@ -10,6 +11,7 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
+use rustix::process::{getegid, geteuid, getgroups};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::net::UnixStream;
 use tokio::time::timeout;
@@ -66,9 +68,11 @@ fn run(paths: &Paths, method: Method, path: &str, limit: Duration) -> Result<Rep
 }
 
 async fn exchange(paths: &Paths, method: Method, path: &str) -> Result<Reply> {
-    let stream = UnixStream::connect(&paths.control_socket)
-        .await
-        .map_err(|error| connect_error(paths, &error))?;
+    let stream = UnixStream::connect(&paths.control_socket).await;
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => return Err(connect_error(paths, &error).await),
+    };
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|error| interrupted(&error))?;
@@ -104,7 +108,7 @@ async fn exchange(paths: &Paths, method: Method, path: &str) -> Result<Reply> {
     }
 }
 
-fn connect_error(paths: &Paths, error: &std::io::Error) -> DaemonError {
+async fn connect_error(paths: &Paths, error: &std::io::Error) -> DaemonError {
     let socket = paths.control_socket.display();
     match error.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => DaemonError::new(
@@ -125,15 +129,57 @@ fn connect_error(paths: &Paths, error: &std::io::Error) -> DaemonError {
                 ErrorCode::Forbidden,
                 format!("you may not use the control socket {socket}"),
             )
-            .with_hint(format!(
-                "run it with sudo, or join the group with `sudo usermod -aG {group} $USER` and \
-                 log in again"
-            ))
+            .with_hint(Membership::of_caller(&group).await.hint(&group))
         }
         _ => DaemonError::new(
             ErrorCode::DaemonUnreachable,
             format!("cannot connect to {socket}: {error}"),
         ),
+    }
+}
+
+/// How this process relates to the socket group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    None,
+    /// The user joined after this session began.
+    NotInSession,
+    Full,
+}
+
+impl Membership {
+    async fn of_caller(group: &str) -> Self {
+        let (uid, gid) = (geteuid().as_raw(), getegid().as_raw());
+        // Whoever cannot be looked up is told how to join.
+        if !matches!(accounts::is_member(uid, gid, group).await, Ok(true)) {
+            return Self::None;
+        }
+        let Ok(Some(wanted)) = accounts::group_id(group).await else {
+            return Self::None;
+        };
+        let groups = getgroups().unwrap_or_default();
+        if gid == wanted || groups.iter().any(|group| group.as_raw() == wanted) {
+            Self::Full
+        } else {
+            Self::NotInSession
+        }
+    }
+
+    fn hint(self, group: &str) -> String {
+        match self {
+            Self::None => format!(
+                "run it with sudo, or join the group with `sudo usermod -aG {group} $USER` and \
+                 log in again"
+            ),
+            Self::NotInSession => format!(
+                "you joined the group `{group}` after this session began: log in again, or run it \
+                 with sudo"
+            ),
+            Self::Full => format!(
+                "you are in the group `{group}`, but the socket does not belong to it: \
+                 `sudo dns-manager doctor` says why"
+            ),
+        }
     }
 }
 
@@ -154,4 +200,22 @@ fn incompatible(problem: &str) -> DaemonError {
         "the daemon may be of another version: compare with `dns-manager version`, and restart it \
          after an update",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_who_is_not_in_the_group_is_told_to_join_it() {
+        let own = tokio::process::Command::new("id").arg("-gn").output();
+        let own = String::from_utf8(own.await.unwrap().stdout).unwrap();
+        assert_eq!(Membership::of_caller(own.trim()).await, Membership::Full);
+        let missing = Membership::of_caller("no-such-group").await;
+        assert_eq!(missing, Membership::None);
+        assert!(missing.hint("g").contains("usermod -aG g"));
+        for member in [Membership::Full, Membership::NotInSession] {
+            assert!(!member.hint("g").contains("usermod"));
+        }
+    }
 }

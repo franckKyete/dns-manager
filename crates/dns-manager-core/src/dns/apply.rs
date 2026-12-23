@@ -9,6 +9,7 @@ use super::DropInFiles;
 use super::render::{DropIn, Forwarding};
 use super::validate::SyntaxCheck;
 use super::verify::Verifier;
+use crate::bootstrap;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::SubsystemId;
 use crate::paths::Paths;
@@ -49,6 +50,21 @@ impl DnsManager {
         let files = self.files.clone();
         blocking(move || operation(&files)).await
     }
+}
+
+/// Without the include, dnsmasq never does what the drop-in says, and every attempt would restart it
+/// for nothing.
+fn require_include(paths: &Paths) -> Result<()> {
+    let settings = bootstrap::dnsmasq_settings(paths);
+    // A file that cannot be read may have the include, so then only the result can tell.
+    if settings.included || !settings.unreadable.is_empty() {
+        return Ok(());
+    }
+    Err(DaemonError::new(
+        ErrorCode::ApplyFailed,
+        "/etc/dnsmasq.conf does not include the drop-in, so dnsmasq would not use it",
+    )
+    .with_hint("run `sudo dns-manager bootstrap`"))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -93,6 +109,8 @@ impl Subsystem for DnsManager {
     }
 
     async fn validate(&self, artifact: &Artifact) -> Result<()> {
+        let paths = self.paths.clone();
+        blocking(move || require_include(&paths)).await?;
         let artifact = artifact.clone();
         let staged = self
             .with_files(move |files| files.stage(artifact.contents()))

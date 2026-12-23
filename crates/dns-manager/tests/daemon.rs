@@ -484,6 +484,40 @@ fn a_reload_replaces_the_configuration_or_keeps_it() {
     assert!(warnings.iter().any(|w| w["id"] == "config-reload-failed"));
 }
 
+/// The file with the inherited servers may appear after the start, but not after a reload.
+#[test]
+fn inherited_upstreams_without_a_source_fail_a_reload_but_not_the_start() {
+    let host = Host::new(&config(&user_group()));
+    let daemon = host.start();
+    daemon.wait_for("STATUS=degraded");
+    let before = data(&host.cli(&["status", "--json"]));
+    let inherit = format!("dns.upstreams = \"inherit\"\n{}", config(&user_group()));
+    host.configure(&inherit);
+    let output = host.cli(&["reload", "--json"]);
+    let error = assert_failure(&output, 2, "invalid-config");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with("dns.upstreams: "), "{message}");
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("start systemd-resolved"), "{hint}");
+    assert!(hint.contains("still in use"), "{hint}");
+    let kept = data(&host.cli(&["status", "--json"]));
+    assert_eq!(kept["daemon"]["revision"], before["daemon"]["revision"]);
+    let warnings = kept["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w["id"] == "config-reload-failed"));
+    drop(daemon);
+
+    let daemon = host.start();
+    daemon.wait_for("STATUS=degraded");
+    let status = data(&host.cli(&["status", "--json"]));
+    let error = &status["subsystems"]["dns"]["last_error"];
+    assert_eq!(error["code"], "invalid-config", "{status}");
+
+    let source = host.path("run/systemd/resolve/resolv.conf");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(source, "nameserver 192.0.2.53\n").unwrap();
+    data(&host.cli(&["reload", "--json"]));
+}
+
 #[test]
 fn the_hangup_signal_reloads_too() {
     let host = Host::standard();

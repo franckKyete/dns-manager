@@ -29,7 +29,7 @@ pub(super) struct Includes {
 impl Includes {
     pub fn find(contents: &[u8]) -> Self {
         let mut found = Self::default();
-        for line in lines(contents).filter(|line| includes_managed_dir(line)) {
+        for line in lines(contents).filter(|line| includes_drop_in(line)) {
             if is_managed(line) {
                 found.managed += 1;
             } else {
@@ -81,11 +81,6 @@ impl ConfigFile {
         Ok(contents.map(|contents| Self { path, contents }))
     }
 
-    /// Whether it makes dnsmasq read the live drop-in.
-    pub fn includes_managed_dir(&self) -> bool {
-        lines(&self.contents).any(includes_managed_dir)
-    }
-
     /// The effective lines, with their number counted from 1.
     pub fn lines(&self) -> impl Iterator<Item = (usize, &[u8])> {
         lines(&self.contents)
@@ -101,6 +96,8 @@ impl ConfigFile {
 pub(super) struct AdminConfig {
     /// By path.
     pub files: Vec<ConfigFile>,
+    /// Whether any of this makes dnsmasq read the live drop-in.
+    pub included: bool,
     /// Says which files and directories could not be read, and why.
     pub unreadable: Vec<String>,
 }
@@ -111,6 +108,7 @@ pub(super) struct AdminConfig {
 pub(super) fn config_files(paths: &Paths) -> AdminConfig {
     let AdminConfig {
         mut files,
+        mut included,
         mut unreadable,
     } = AdminConfig::default();
     let mut pending = vec![PathBuf::from(Target::DnsmasqConf.as_str())];
@@ -121,6 +119,7 @@ pub(super) fn config_files(paths: &Paths) -> AdminConfig {
             .next_back()
     {
         let dir = IncludedDir::parse(unquoted(value.as_bytes()));
+        included |= dir.includes_drop_in();
         pending.extend(dir.files(paths, &mut unreadable));
     }
     while let Some(path) = pending.pop() {
@@ -136,6 +135,10 @@ pub(super) fn config_files(paths: &Paths) -> AdminConfig {
             }
         };
         for (_, line) in file.lines() {
+            if includes_drop_in(line) {
+                included = true;
+                continue;
+            }
             match option(line) {
                 (b"conf-file", Some(value)) => pending.push(to_path(unquoted(value))),
                 (b"conf-dir", Some(value)) => {
@@ -150,7 +153,11 @@ pub(super) fn config_files(paths: &Paths) -> AdminConfig {
     unreadable.sort();
     // Several files can include the same one.
     unreadable.dedup();
-    AdminConfig { files, unreadable }
+    AdminConfig {
+        files,
+        included,
+        unreadable,
+    }
 }
 
 /// Files next to the Managed Directory, whether or not dnsmasq reads them.
@@ -187,6 +194,10 @@ impl<'a> IncludedDir<'a> {
 
     fn is_managed_dir(&self) -> bool {
         self.dir == Target::ManagedDir.as_str().as_bytes()
+    }
+
+    fn includes_drop_in(&self) -> bool {
+        self.is_managed_dir() && self.selects(b"dns-manager.conf")
     }
 
     fn selects(&self, name: &[u8]) -> bool {
@@ -271,12 +282,12 @@ fn effective(line: &[u8]) -> &[u8] {
     line[..comment.unwrap_or(line.len())].trim_ascii()
 }
 
-fn includes_managed_dir(line: &[u8]) -> bool {
-    let (b"conf-dir", Some(value)) = option(effective(line)) else {
-        return false;
-    };
-    let included = IncludedDir::parse(value);
-    included.is_managed_dir() && included.selects(b"dns-manager.conf")
+fn includes_drop_in(line: &[u8]) -> bool {
+    match option(effective(line)) {
+        (b"conf-dir", Some(value)) => IncludedDir::parse(value).includes_drop_in(),
+        (b"conf-file", Some(value)) => unquoted(value) == Target::DropIn.as_str().as_bytes(),
+        _ => false,
+    }
 }
 
 fn unquoted(value: &[u8]) -> &[u8] {
@@ -309,6 +320,7 @@ mod tests {
             "conf-dir=/etc/dnsmasq.d/dns-manager/,*.conf",
             "  conf-dir = \"/etc/dnsmasq.d/dns-manager\" , *.conf  # mine",
             "conf-dir=/etc/dnsmasq.d/dns-manager,.bak",
+            "conf-file=/etc/dnsmasq.d/dns-manager/dns-manager.conf",
         ] {
             assert_eq!(find(line), (0, 1), "{line}");
         }
@@ -381,6 +393,7 @@ mod tests {
         );
         write("srv/no", "");
         let paths = Paths::with_root(root.path());
+        assert!(config_files(&paths).included);
         let found = || -> Vec<_> {
             let files = config_files(&paths).files.into_iter();
             files.map(|file| file.path.display().to_string()).collect()
@@ -398,5 +411,13 @@ mod tests {
         );
         assert_eq!(found()[1], "/etc/dnsmasq.d/x.conf");
         assert_eq!(found().len(), 4);
+
+        write("etc/dnsmasq.conf", "");
+        assert!(!config_files(&paths).included);
+        write(
+            "etc/default/dnsmasq",
+            "CONFIG_DIR=/etc/dnsmasq.d/dns-manager\n",
+        );
+        assert!(config_files(&paths).included);
     }
 }

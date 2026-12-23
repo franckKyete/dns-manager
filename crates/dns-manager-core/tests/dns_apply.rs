@@ -152,6 +152,10 @@ impl Host {
             paths,
         };
         host.write_main("");
+        // The daemon looks for the real path, which the line for the temporary directory is not.
+        fs::create_dir(host.paths.host("/etc/default")).unwrap();
+        let defaults = "CONFIG_DIR=/etc/dnsmasq.d/dns-manager,*.conf\n";
+        fs::write(host.paths.host("/etc/default/dnsmasq"), defaults).unwrap();
         host
     }
 
@@ -285,6 +289,31 @@ async fn a_rejected_staged_file_never_becomes_live() {
     assert!(failure.error.message.contains(".staging"), "{failure}");
     assert_eq!(host.live(), before);
     assert_eq!(host.service.restarts(), 1);
+}
+
+#[tokio::test]
+async fn without_the_include_nothing_is_touched() {
+    let host = Host::new();
+    fs::write(host.files.live(), "# from bootstrap\n").unwrap();
+    fs::write(host.paths.host("/etc/default/dnsmasq"), "").unwrap();
+    for _ in 0..3 {
+        let failure = host.apply(&desired(&["a.test"], OLD)).await.unwrap_err();
+        assert_eq!(failure.rollback, Rollback::NotNeeded);
+        assert!(failure.error.message.contains("does not include"));
+        let hint = failure.error.hint.unwrap();
+        assert!(hint.contains("sudo dns-manager bootstrap"), "{hint}");
+    }
+    assert_eq!(host.live(), "# from bootstrap\n");
+    assert_eq!(host.service.restarts(), 0);
+
+    // The include may be in a file that cannot be read, so this is left to dnsmasq.
+    fs::write(host.paths.host("/etc/not-a-directory"), "").unwrap();
+    host.write_main("conf-dir=/etc/not-a-directory\n");
+    let failure = host.apply(&desired(&["a.test"], OLD)).await.unwrap_err();
+    assert!(
+        failure.error.message.contains("dnsmasq rejects"),
+        "{failure}"
+    );
 }
 
 #[tokio::test]
@@ -513,7 +542,13 @@ async fn the_reconciler_keeps_dnsmasq_at_the_desired_state() {
     wait_for(&mut events, |e| matches!(e, Event::Applied { .. })).await;
     host.assert_serves(OLD).await;
 
-    assert_eq!(handle.reload(config(NEW)).await.unwrap(), 2);
+    assert_eq!(
+        handle
+            .reload(config(NEW).map_err(Into::into))
+            .await
+            .unwrap(),
+        2
+    );
     let applied = |event: &Event| matches!(event, Event::Applied { revision: 2, .. });
     wait_for(&mut events, applied).await;
     host.assert_serves(NEW).await;

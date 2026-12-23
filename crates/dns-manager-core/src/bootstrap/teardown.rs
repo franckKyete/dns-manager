@@ -319,8 +319,8 @@ impl TeardownPlan {
                 }
                 if daemon.enabled {
                     self.warnings.push(format!(
-                        "{0} still starts at boot, and fails without the bootstrap: run `sudo \
-                         systemctl disable {0}`",
+                        "{0} still starts at boot, but applies nothing without the bootstrap: run \
+                         `sudo systemctl disable {0}`",
                         units::DAEMON
                     ));
                 }

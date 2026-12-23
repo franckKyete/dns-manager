@@ -121,7 +121,7 @@ async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHand
         config: handle.config(),
         verifier: Verifier::new(Doctor::ANSWER_TIMEOUT),
     });
-    let reloader = Reloader::new(paths.config_file, handle.clone());
+    let reloader = Reloader::new(paths.clone(), handle.clone());
     let api = Api {
         access: Access::new(socket_group, handle.config()),
         status: handle.status(),

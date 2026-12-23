@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -586,6 +586,23 @@ async fn applying_the_same_revision_again_is_no_fault() {
     let report = host.report().await;
     assert_eq!(find(&report, "units").severity, Fail);
     assert_eq!(find(&report, "port-53").severity, Fail);
+}
+
+#[tokio::test]
+async fn a_socket_that_its_group_cannot_use() {
+    let host = Host::healthy().await;
+    host.write("/run/dns-manager/control.sock", "");
+    let socket = fs::metadata(host.path("/run/dns-manager/control.sock")).unwrap();
+    let other = if socket.gid() == 0 { "daemon" } else { "root" };
+    for (group, summary, hint) in [
+        (other, "does not belong to the group", "usermod -aG"),
+        ("no-such-group", "does not exist", "groupadd no-such-group"),
+    ] {
+        host.run_config(&format!("access.socket_group = \"{group}\"\n{CONFIG}"));
+        let check = host.check("config").await;
+        assert_check(&check, Warn, summary, hint);
+        assert_check(&check, Warn, summary, "restart dns-manager.service");
+    }
 }
 
 #[tokio::test]

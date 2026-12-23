@@ -3,7 +3,8 @@
 //! The doctor runs inside the daemon, which has no privileges. It changes nothing, and says so when
 //! it cannot see something instead of guessing.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
+use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,8 +15,10 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
-use super::port_owner::{self, PortHolder, Protocol};
+use super::port_53::{Claims, Demand, list, look_hint};
+use super::port_owner::{self, PortHolder};
 use super::status::{StatusSnapshot, SubsystemStatus, WarningId};
+use crate::accounts;
 use crate::bootstrap::{self, DnsmasqSettings, Package};
 use crate::config::{self, Config, ConfigError, Upstreams};
 use crate::dns::DropInFiles;
@@ -123,7 +126,19 @@ impl Doctor {
     async fn gather(&self) -> Facts {
         let status = self.status.borrow().clone();
         let config = self.config.borrow().clone();
-        let (dnsmasq, caddy, resolved, daemon, network, answers, packages, holders, drop_in, files) = tokio::join!(
+        let (
+            dnsmasq,
+            caddy,
+            resolved,
+            daemon,
+            network,
+            answers,
+            packages,
+            holders,
+            drop_in,
+            files,
+            socket,
+        ) = tokio::join!(
             self.unit(units::DNSMASQ),
             self.unit(units::CADDY),
             self.unit(units::RESOLVED),
@@ -142,6 +157,10 @@ impl Doctor {
                 let upstreams = config.dns.upstreams.clone();
                 move |doctor| Ok(doctor.config_files(&upstreams))
             }),
+            fact(
+                "looking up the group of the control socket",
+                self.socket_group(&config.access.socket_group)
+            ),
         );
         Facts {
             status,
@@ -156,6 +175,7 @@ impl Doctor {
             holders,
             drop_in,
             files,
+            socket,
         }
     }
 
@@ -253,6 +273,17 @@ impl Doctor {
         })
     }
 
+    async fn socket_group(&self, wanted: &str) -> Result<SocketGroup> {
+        let Ok(socket) = std::fs::metadata(&self.paths.control_socket) else {
+            return Ok(SocketGroup::Right);
+        };
+        Ok(match accounts::group_id(wanted).await? {
+            None => SocketGroup::Missing,
+            Some(gid) if gid == socket.gid() => SocketGroup::Right,
+            Some(_) => SocketGroup::Other,
+        })
+    }
+
     fn config_files(&self, upstreams: &Upstreams) -> ConfigFiles {
         ConfigFiles {
             candidate: config::load(&self.paths.config_file),
@@ -279,6 +310,15 @@ struct Facts {
     holders: Result<Vec<PortHolder>>,
     drop_in: Result<LiveDropIn>,
     files: Result<ConfigFiles>,
+    socket: Result<SocketGroup>,
+}
+
+enum SocketGroup {
+    /// Its members can use the control socket, or there is no socket.
+    Right,
+    Other,
+    /// There is no such group.
+    Missing,
 }
 
 enum Answers {
@@ -506,7 +546,7 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
     let holders = match &facts.holders {
         Ok(holders) => holders,
         Err(error) => {
-            let error = error.clone().with_hint(port_hint(true));
+            let error = error.clone().with_hint(look_hint(true));
             return found.unknown(&error);
         }
     };
@@ -517,17 +557,20 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
         let is_down = !pending && matches!(state.active.as_str(), "inactive" | "failed");
         (state.is_active(), is_down)
     });
-    let is_needed = |ip: IpAddr| {
-        ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || advertised.is_some_and(|a| ip == a)
-    };
-    // With `bind-dynamic`, dnsmasq has one socket for each address of an interface. It does not
-    // start if it cannot get all of them, but once it runs it does without those that others were
-    // first to take, such as a dnsmasq for virtual machines on their bridge. The stub of
-    // systemd-resolved is never in its way: no interface has the address 127.0.0.53.
-    let is_in_the_way = |ip: IpAddr| {
-        let is_stub = matches!(ip, IpAddr::V4(ip) if ip.is_loopback());
-        is_needed(ip) || (is_down && !is_stub)
-    };
+    let claims = Claims::find(
+        holders,
+        Demand {
+            advertised: node.advertised_address,
+            starts: is_down,
+            runs: !is_down,
+        },
+    );
+    let Claims {
+        open,
+        foreign,
+        unseen,
+        ..
+    } = &claims;
     // Whether dnsmasq answers on 127.0.0.1 as it should, if that is known.
     let answers = match &facts.answers {
         Ok(Answers::NoZones(result)) => Some(result.is_ok()),
@@ -535,52 +578,24 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
         Ok(Answers::NoAddress) | Err(_) => None,
     };
 
-    let mut elsewhere = false;
-    let (mut foreign, mut unseen, mut open) = (Vec::new(), Vec::new(), Vec::new());
-    for holder in holders {
-        let ip = holder.socket.address.ip().to_canonical();
-        if !is_in_the_way(ip) {
-            continue;
-        }
-        elsewhere |= !is_needed(ip);
-        if holder.socket.protocol == Protocol::Udp {
-            open.push(ip);
-        }
-        if holder.processes.is_empty() {
-            unseen.push(holder);
-        } else if is_down || !holder.processes.iter().any(|p| p.name == "dnsmasq") {
-            foreign.push(holder);
-        }
-    }
-
-    let exception = if elsewhere {
-        "; if it serves another network, such as that of virtual machines, it can stay if \
-         /etc/dnsmasq.conf has `except-interface=` with its interface"
-    } else {
-        ""
-    };
     if !foreign.is_empty() {
         found.fail(
-            format!("port 53 is not held by {unit}, but by {}", list(&foreign)),
-            format!(
-                "stop that service or keep it off port 53, then run `sudo systemctl restart \
-                 {unit}`{exception}"
-            ),
+            format!("port 53 is not held by {unit}, but by {}", list(foreign)),
+            claims.foreign_hint(&format!("run `sudo systemctl restart {unit}`")),
         );
     }
     let may_be_dnsmasq = !is_down && answers.unwrap_or(is_active);
     if !unseen.is_empty() && !may_be_dnsmasq && (is_active || !pending) {
-        let has_udp = unseen.iter().any(|h| h.socket.protocol == Protocol::Udp);
-        let holders = list(&unseen);
+        let holders = list(unseen);
         if is_down {
             found.fail(
                 format!("dnsmasq is not running, and port 53 is held by {holders}"),
-                port_hint(has_udp) + exception,
+                claims.unseen_hint(),
             );
         } else {
             found.warn(
                 format!("port 53 may not be held by dnsmasq, but by {holders}"),
-                port_hint(has_udp),
+                claims.unseen_hint(),
             );
         }
     }
@@ -627,33 +642,6 @@ fn has_address(facts: &Facts) -> Option<bool> {
     let advertised = facts.status.node.advertised_address?;
     let network = facts.network.as_ref().ok()?;
     Some(network.addresses.iter().any(|a| a.address == advertised))
-}
-
-fn port_hint(udp: bool) -> String {
-    let option = if udp { "-lunp" } else { "-ltnp" };
-    format!("run sudo ss {option} 'sport = :53'")
-}
-
-fn list(holders: &[&PortHolder]) -> String {
-    let mut texts: Vec<String> = Vec::new();
-    for PortHolder { socket, processes } in holders {
-        let processes: Vec<_> = processes
-            .iter()
-            // The process chose its name, which may contain anything.
-            .map(|process| format!("{} (pid {})", process.name.escape_debug(), process.pid))
-            .collect();
-        let who = if processes.is_empty() {
-            format!("a process that only root can see (uid {})", socket.uid)
-        } else {
-            processes.join(", ")
-        };
-        let text = format!("{who} on {} {}", socket.protocol, socket.address);
-        // Several threads can share an address.
-        if !texts.contains(&text) {
-            texts.push(text);
-        }
-    }
-    texts.join(", ")
 }
 
 fn check_drop_in(
@@ -821,6 +809,32 @@ fn check_config(found: &mut Findings, facts: &Facts) {
         ),
     }
 
+    let group = &running.access.socket_group;
+    let user = accounts::SERVICE_USER;
+    match &facts.socket {
+        Ok(SocketGroup::Right) => {}
+        Ok(SocketGroup::Other) => found.warn(
+            format!(
+                "the control socket does not belong to the group `{group}` of \
+                 `access.socket_group`, so its members cannot use it"
+            ),
+            format!(
+                "run `sudo usermod -aG {group} {user}`, because the daemon can only pass the \
+                 socket to a group of its own user, then `sudo systemctl restart {}`",
+                units::DAEMON
+            ),
+        ),
+        Ok(SocketGroup::Missing) => found.warn(
+            format!("the group `{group}` of `access.socket_group` does not exist"),
+            format!(
+                "correct it, or run `sudo groupadd {group}` and `sudo usermod -aG {group} {user}`; \
+                 then run `sudo systemctl restart {}`",
+                units::DAEMON
+            ),
+        ),
+        Err(error) => found.unknown(error),
+    }
+
     let inherits = running.dns.upstreams == Upstreams::Inherit;
     let settings = &files.dnsmasq;
     let include = if settings.included {
@@ -867,7 +881,7 @@ fn check_config(found: &mut Findings, facts: &Facts) {
         {
             found.warn(
                 format!(
-                    "the upstreams are inherited from {}, which is out of date because {} is not \
+                    "the DNS Upstreams are inherited from {}, which is out of date because {} is not \
                      active",
                     file.path(),
                     units::RESOLVED

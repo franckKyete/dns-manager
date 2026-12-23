@@ -16,7 +16,7 @@ min_apply_interval = "5s"            # at least 5s, or systemd refuses to restar
 safety_poll_interval = "30s"
 
 [dns]
-upstreams = ["1.1.1.1", "9.9.9.9"]   # or "inherit" to use the network's own servers
+upstreams = ["1.1.1.1", "9.9.9.9"]   # DNS Upstreams, or "inherit" to use those of the network
 record_ttl = 30                      # seconds
 
 [lifecycle]
@@ -24,10 +24,13 @@ audit_interval = "60s"
 apply_timeout = "10s"
 
 [access]
-socket_group = "dns-manager"         # may use the control socket
+# Members may use the control socket. For another group, first add the daemon's user to it with
+# `sudo usermod -aG <group> dns-manager`, and then restart the daemon. Otherwise only root can.
+socket_group = "dns-manager"
 admin_group = "wheel"                # may also administer the daemon
 
-# Add one block per zone. `tls` is "internal" (default) or "http-only".
+# Add one block per zone. `tls` is "internal" (default) or "http-only". It has no effect until
+# dns-manager manages Caddy, which is a later milestone.
 # [[zones]]
 # name = "myapp.test"
 # tls = "internal"

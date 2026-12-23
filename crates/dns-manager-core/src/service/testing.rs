@@ -8,6 +8,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::stream::BoxStream;
 
+use super::systemd::TIMEOUT_SETTING;
 use super::traits::{UnitAction, UnitController, UnitState, UnitStateChange, timeout_error};
 use crate::error::{DaemonError, ErrorCode, Result};
 
@@ -145,10 +146,10 @@ pub fn job_failed(action: UnitAction, unit: &str) -> DaemonError {
     action.job_error(unit, "failed")
 }
 
-/// The error of an action that exceeded the apply timeout, exactly as the real controller
-/// reports it.
+/// The error of an action that exceeded the apply timeout, exactly as the real controller of the
+/// daemon reports it.
 pub fn timed_out(action: UnitAction, unit: &str) -> DaemonError {
-    timeout_error(&action.to_string(), unit)
+    timeout_error(&action.to_string(), unit, Some(TIMEOUT_SETTING))
 }
 
 #[async_trait]

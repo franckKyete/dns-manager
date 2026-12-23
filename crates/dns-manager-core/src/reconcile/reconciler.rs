@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use super::address::{AddressWatch, NetworkSource, facts, same_policy};
 use super::pipeline::{self, Applied, DesiredState, Failure, Rollback, Subsystem};
 use super::scheduler::{Cause, Ended, Schedule};
-use crate::config::{Config, ConfigError, NetworkConfig};
+use crate::config::{Config, NetworkConfig};
 use crate::diagnostics::status::{
     AddressFacts, DaemonState, OwnerWarning, StatusPublisher, StatusSnapshot,
 };
@@ -112,7 +112,6 @@ enum Input {
         candidate: Box<Result<Config>>,
         reply: oneshot::Sender<Result<u64>>,
     },
-    Reconcile,
     Network(Result<NetworkSnapshot>),
     Finished(Finished),
 }
@@ -137,21 +136,18 @@ pub struct ReconcilerHandle {
 impl ReconcilerHandle {
     /// Replaces the running configuration, and returns the revision of the Desired State then.
     ///
-    /// Takes the result of loading the file, because the status also has to tell when that failed.
+    /// Takes the result of loading and checking the file, because the status also has to tell when
+    /// that failed. A successful reload always reads the network state and applies the Desired State
+    /// again.
     /// Returns once the change is saved, without waiting for it to be applied. After an error the
     /// previous configuration stays in use. Callers must not load the file concurrently, or the
     /// older contents could win.
-    pub async fn reload(&self, candidate: std::result::Result<Config, ConfigError>) -> Result<u64> {
+    pub async fn reload(&self, candidate: Result<Config>) -> Result<u64> {
         let (reply, answer) = oneshot::channel();
-        let candidate = Box::new(candidate.map_err(Into::into));
-        self.send(Input::Reload { candidate, reply }).await?;
+        let candidate = Box::new(candidate);
+        let input = Input::Reload { candidate, reply };
+        self.inputs.send(input).await.map_err(|_| stopped())?;
         answer.await.unwrap_or_else(|_| Err(stopped()))
-    }
-
-    /// Reads the network state and applies the Desired State again, without waiting for a retry
-    /// that is planned for later. Returns at once; the status tells the result.
-    pub async fn reconcile(&self) -> Result<()> {
-        self.send(Input::Reconcile).await
     }
 
     /// The latest status. It is valid before the Reconciler runs, too.
@@ -162,10 +158,6 @@ impl ReconcilerHandle {
     /// The running configuration, for whoever has to follow a reload.
     pub fn config(&self) -> watch::Receiver<Arc<Config>> {
         self.config.clone()
-    }
-
-    async fn send(&self, input: Input) -> Result<()> {
-        self.inputs.send(input).await.map_err(|_| stopped())
     }
 }
 
@@ -278,10 +270,6 @@ impl Reconciler {
                 }
                 // The caller may have gone away.
                 let _ = reply.send(result);
-            }
-            Input::Reconcile => {
-                self.capture();
-                self.request_runs();
             }
             Input::Network(result) => self.network_read(result).await,
             Input::Finished(finished) => self.run_finished(finished),

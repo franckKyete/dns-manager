@@ -1,11 +1,15 @@
 //! `dns-manager bootstrap`.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 
 use dns_manager_core::bootstrap::{self, Change, Inspection};
-use dns_manager_core::diagnostics::port_owner::PortHolder;
+use dns_manager_core::config::{Config, ConfigError};
 use dns_manager_core::error::Result;
+use dns_manager_core::paths::Paths;
+use dns_manager_core::service::traits::UnitState;
+use dns_manager_core::service::units::DAEMON;
 
 use crate::cli::changes::{self, Decision};
 use crate::cli::{args::ChangeArgs, output};
@@ -23,6 +27,7 @@ async fn bootstrap(args: &ChangeArgs) -> Result<ExitCode> {
     text.push('\n');
     if plan.changes.is_empty() && plan.blockers.is_empty() {
         text.push_str("This host is prepared. Nothing to change.");
+        text.push_str(&next_steps(&host.paths, &inspection));
         return Ok(output::result(&text));
     }
     changes::describe(&mut text, &plan.changes, Change::diff);
@@ -30,9 +35,61 @@ async fn bootstrap(args: &ChangeArgs) -> Result<ExitCode> {
         return Ok(code);
     }
     bootstrap::apply(&host, &plan).await?;
-    Ok(output::result(
-        "\nThis host is prepared. `sudo dns-manager teardown` reverses the changes.",
-    ))
+    Ok(output::result(&format!(
+        "\nThis host is prepared. `sudo dns-manager teardown` reverses the changes.{}",
+        next_steps(&host.paths, &inspection)
+    )))
+}
+
+fn next_steps(paths: &Paths, inspection: &Inspection) -> String {
+    let daemon = inspection.units.iter().find(|(unit, _)| *unit == DAEMON);
+    let daemon = daemon.and_then(|(_, state)| state.as_ref().ok());
+    describe_next_steps(&paths.config_file, &inspection.config, daemon)
+}
+
+/// What is left to do until the daemon serves a zone. Bootstrap prepares dnsmasq only.
+fn describe_next_steps(
+    file: &Path,
+    config: &std::result::Result<Config, ConfigError>,
+    daemon: Option<&UnitState>,
+) -> String {
+    let file = file.display();
+    let mut steps = Vec::new();
+    if let Err(error) = config {
+        let error = error.to_string();
+        let error = output::printable(error.trim_end());
+        steps.push(format!("provide a valid {file}: {error}"));
+    }
+    let has_no_zone = match config {
+        Ok(config) => config.zones.is_empty(),
+        Err(ConfigError::Read { .. }) => true,
+        // The message above has the better advice.
+        Err(ConfigError::Invalid(_)) => false,
+    };
+    if has_no_zone {
+        steps.push(format!("add a `[[zones]]` entry to {file}"));
+    }
+    if let Some(daemon) = daemon.filter(|daemon| daemon.is_installed()) {
+        if daemon.is_active() && !steps.is_empty() {
+            steps.push("run `sudo dns-manager reload`".into());
+        }
+        if !daemon.is_active() || !daemon.enabled {
+            steps.push("run `sudo systemctl enable --now dns-manager`".into());
+        }
+    }
+    if steps.is_empty() {
+        return String::new();
+    }
+    let problem = if config.is_err() {
+        "The daemon cannot start with this configuration. "
+    } else {
+        ""
+    };
+    let mut text = format!("\n\n{problem}Next:");
+    for (index, step) in steps.iter().enumerate() {
+        let _ = write!(text, "\n  {}. {step}", index + 1);
+    }
+    text
 }
 
 fn describe_host(inspection: &Inspection) -> String {
@@ -67,7 +124,7 @@ fn describe_host(inspection: &Inspection) -> String {
         row("port 53", "free");
     }
     for holder in &inspection.port_53 {
-        row("port 53", &describe_holder(holder));
+        row("port 53", &holder.to_string());
     }
     if let Some(target) = &inspection.resolv_conf {
         row(
@@ -105,18 +162,59 @@ fn describe_host(inspection: &Inspection) -> String {
     text
 }
 
-fn describe_holder(holder: &PortHolder) -> String {
-    let socket = &holder.socket;
-    let processes: Vec<_> = holder
-        .processes
-        .iter()
-        // The process chose its name, which may contain anything.
-        .map(|process| format!("{} (pid {})", process.name.escape_debug(), process.pid))
-        .collect();
-    let holders = if processes.is_empty() {
-        format!("a process that only root can see, uid {}", socket.uid)
-    } else {
-        processes.join(", ")
-    };
-    format!("{} {} {holders}", socket.protocol, socket.address)
+#[cfg(test)]
+mod tests {
+    use dns_manager_core::config::{load, parse};
+
+    use super::*;
+
+    fn next(
+        config: &std::result::Result<Config, ConfigError>,
+        daemon: (&str, &str, bool),
+    ) -> String {
+        let (load, active, enabled) = daemon;
+        let daemon = UnitState {
+            load: load.into(),
+            active: active.into(),
+            enabled,
+        };
+        describe_next_steps(Path::new("/c.toml"), config, Some(&daemon))
+    }
+
+    #[test]
+    fn the_end_says_what_is_left_to_do() {
+        const START: &str = "run `sudo systemctl enable --now dns-manager`";
+        let stopped = ("loaded", "inactive", false);
+        let running = ("loaded", "active", true);
+        let missing = ("not-found", "inactive", false);
+        let zone = parse("[[zones]]\nname = \"a.test\"\n");
+        assert_eq!(next(&zone, running), "");
+        assert_eq!(next(&zone, missing), "");
+        assert_eq!(next(&zone, stopped), format!("\n\nNext:\n  1. {START}"));
+
+        let empty = parse("");
+        let add = "add a `[[zones]]` entry to /c.toml";
+        assert_eq!(
+            next(&empty, stopped),
+            format!("\n\nNext:\n  1. {add}\n  2. {START}")
+        );
+        assert_eq!(
+            next(&empty, running),
+            format!("\n\nNext:\n  1. {add}\n  2. run `sudo dns-manager reload`")
+        );
+        assert_eq!(next(&empty, missing), format!("\n\nNext:\n  1. {add}"));
+    }
+
+    #[test]
+    fn an_unusable_configuration_is_named_at_the_end() {
+        let stopped = ("loaded", "inactive", false);
+        let text = next(&parse("dns.record_ttl = \"soon\""), stopped);
+        let start = "\n\nThe daemon cannot start with this configuration. Next:\n  \
+                     1. provide a valid /c.toml: dns.record_ttl: ";
+        assert!(text.starts_with(start), "{text}");
+        assert!(text.contains("\n  2. run `sudo systemctl enable"), "{text}");
+        let text = next(&load(Path::new("/nonexistent/c.toml")), stopped);
+        assert!(text.contains("cannot read /nonexistent/c.toml"), "{text}");
+        assert!(text.contains("2. add a `[[zones]]` entry"), "{text}");
+    }
 }
