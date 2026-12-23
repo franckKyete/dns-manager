@@ -27,7 +27,7 @@ pub fn run() -> ExitCode {
     let paths = cli.root.map_or_else(Paths::system, Paths::with_root);
     match cli.command {
         Command::Status(args) => commands::status::run(&args, &paths),
-        Command::Doctor(args) => commands::doctor::run(&args),
+        Command::Doctor(args) => commands::doctor::run(&args, &paths),
         Command::Reload(args) => commands::reload::run(&args, &paths),
         Command::Version(args) => commands::version::run(&args, &paths),
         Command::Completions(args) => commands::completions::run(&args),

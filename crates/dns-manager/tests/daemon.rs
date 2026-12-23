@@ -319,7 +319,7 @@ fn every_answer_is_an_envelope() {
         ("GET /v1/status/x", "", "", 404, "not-found"),
         ("DELETE /v1/status", "", "", 405, "invalid-request"),
         ("GET /v1/reload", "", "", 405, "invalid-request"),
-        ("GET /v1/doctor", "", "", 501, "internal"),
+        ("POST /v1/doctor", "", "", 405, "invalid-request"),
         (
             "POST /v1/reload",
             "Content-Length: 65537\r\n",
@@ -356,6 +356,37 @@ fn every_answer_is_an_envelope() {
         }
     }
     assert_eq!(host.state()["revision"], 1, "nothing was reloaded");
+}
+
+#[test]
+fn doctor_reports_to_every_member() {
+    let host = Host::standard();
+    let output = host.cli(&["doctor", "--json"]);
+    let error = assert_failure(&output, 6, "daemon-unreachable");
+    assert!(error["hint"].as_str().unwrap().contains("systemctl start"));
+
+    let daemon = host.start();
+    daemon.wait_for("STATUS=degraded");
+    let output = host.as_user(&["doctor", "--json"]);
+    // The DNS subsystem cannot work here, and that is what the report has to say.
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["data"]["severity"], "fail");
+    let check = |id: &str| {
+        let checks = envelope["data"]["checks"].as_array().unwrap();
+        checks.iter().find(|check| check["id"] == id).unwrap()
+    };
+    assert_eq!(check("units")["severity"], "warn");
+    assert_eq!(check("state")["severity"], "fail");
+    assert_eq!(check("address")["severity"], "pass");
+
+    let output = host.as_user(&["doctor"]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let text = stdout(&output);
+    assert!(text.contains("\nFAIL     state        revision "), "{text}");
+    assert!(text.contains(" failed, "), "{text}");
+    assert_eq!(stderr(&output), "");
 }
 
 #[test]

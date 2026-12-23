@@ -5,7 +5,6 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,8 +34,8 @@ const FACT_TIMEOUT: Duration = Duration::from_secs(5);
 const LISTED_ZONES: usize = 3;
 
 const AGAIN: &str = "run `dns-manager doctor` again in a few seconds; if this stays, see \
-                     `journalctl -u dns-manager.service`";
-const LOG: &str = "see `journalctl -u dns-manager.service`";
+                     `journalctl -u dns-manager`";
+const LOG: &str = "see `journalctl -u dns-manager`";
 const SEE_STATE: &str = "the last apply failed, see the `state` check";
 
 /// How much a [`Check`] matters.
@@ -87,8 +86,6 @@ pub struct DoctorReport {
 #[derive(Clone)]
 pub struct Doctor {
     pub paths: Paths,
-    /// The file the daemon was started with, which can be another than `paths` says.
-    pub config_file: PathBuf,
     pub units: Arc<dyn UnitController>,
     pub status: watch::Receiver<Arc<StatusSnapshot>>,
     /// The running configuration.
@@ -101,7 +98,10 @@ impl Doctor {
     /// How long to wait for dnsmasq, for all Zones together.
     pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
-    /// Runs every check. Takes a few seconds, 10 at most, and never fails as a whole: what cannot
+    /// The most that [`run`](Self::run) can take: it looks twice if something changed meanwhile.
+    pub const RUN_LIMIT: Duration = FACT_TIMEOUT.saturating_mul(2);
+
+    /// Runs every check. Takes a few milliseconds if all is well, and never fails as a whole: what cannot
     /// be found out is reported by the check that needed it.
     pub async fn run(&self) -> DoctorReport {
         let mut facts = self.gather().await;
@@ -237,7 +237,7 @@ impl Doctor {
 
     fn config_files(&self, upstreams: &Upstreams) -> ConfigFiles {
         ConfigFiles {
-            candidate: config::load(&self.config_file),
+            candidate: config::load(&self.paths.config_file),
             dnsmasq: bootstrap::dnsmasq_settings(&self.paths),
             forwarding: Forwarding::resolve(upstreams, &self.paths),
         }
@@ -470,16 +470,21 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
     };
     let node = &facts.status.node;
     let advertised = node.advertised_address.map(IpAddr::from);
-    // With `bind-dynamic`, dnsmasq has one socket per address and does without those it cannot get.
-    // So the stub of systemd-resolved on 127.0.0.53, or a dnsmasq for virtual machines on their
-    // bridge, is not in its way.
-    let is_needed = |ip: IpAddr| {
-        ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || advertised.is_some_and(|a| ip == a)
-    };
     let (is_active, is_down) = facts.dnsmasq.as_ref().map_or((false, false), |state| {
         let is_down = matches!(state.active.as_str(), "inactive" | "failed");
         (state.is_active(), is_down)
     });
+    let is_needed = |ip: IpAddr| {
+        ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || advertised.is_some_and(|a| ip == a)
+    };
+    // With `bind-dynamic`, dnsmasq has one socket for each address of an interface. It does not
+    // start if it cannot get all of them, but once it runs it does without those that others were
+    // first to take, such as a dnsmasq for virtual machines on their bridge. The stub of
+    // systemd-resolved is never in its way: no interface has the address 127.0.0.53.
+    let is_in_the_way = |ip: IpAddr| {
+        let is_stub = matches!(ip, IpAddr::V4(ip) if ip.is_loopback());
+        is_needed(ip) || (is_down && !is_stub)
+    };
     // Whether dnsmasq answers on 127.0.0.1 as it should, if that is known.
     let answers = match &facts.answers {
         Ok(Answers::NoZones(result)) => Some(result.is_ok()),
@@ -487,12 +492,14 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
         Ok(Answers::NoAddress) | Err(_) => None,
     };
 
+    let mut elsewhere = false;
     let (mut foreign, mut unseen, mut open) = (Vec::new(), Vec::new(), Vec::new());
     for holder in holders {
         let ip = holder.socket.address.ip().to_canonical();
-        if !is_needed(ip) {
+        if !is_in_the_way(ip) {
             continue;
         }
+        elsewhere |= !is_needed(ip);
         if holder.socket.protocol == Protocol::Udp {
             open.push(ip);
         }
@@ -503,22 +510,29 @@ fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
         }
     }
 
+    let exception = if elsewhere {
+        "; if it serves another network, such as that of virtual machines, it can stay if \
+         /etc/dnsmasq.conf has `except-interface=` with its interface"
+    } else {
+        ""
+    };
     if !foreign.is_empty() {
         found.fail(
             format!("port 53 is not held by {unit}, but by {}", list(&foreign)),
             format!(
-                "stop that service or keep it off port 53, then run `sudo systemctl restart {unit}`"
+                "stop that service or keep it off port 53, then run `sudo systemctl restart \
+                 {unit}`{exception}"
             ),
         );
     }
-    let may_be_dnsmasq = answers.unwrap_or(is_active);
+    let may_be_dnsmasq = !is_down && answers.unwrap_or(is_active);
     if !unseen.is_empty() && !may_be_dnsmasq {
         let has_udp = unseen.iter().any(|h| h.socket.protocol == Protocol::Udp);
         let holders = list(&unseen);
         if is_down {
             found.fail(
                 format!("dnsmasq is not running, and port 53 is held by {holders}"),
-                port_hint(has_udp),
+                port_hint(has_udp) + exception,
             );
         } else {
             found.warn(
@@ -607,8 +621,8 @@ fn check_drop_in(
         (None, None) => found.warn("nothing was applied yet, and there is no drop-in", wait),
         (Some(_), None) => found.fail(
             "the drop-in is missing, although it was applied",
-            "run `dns-manager reload` to write it again; if that fails, run `sudo dns-manager \
-             bootstrap`",
+            "run `sudo dns-manager reload` to write it again; if that fails, run \
+             `sudo dns-manager bootstrap`",
         ),
         (Some(applied), Some(live_hash)) if applied == live_hash => {
             if live.unproven {
@@ -628,8 +642,8 @@ fn check_drop_in(
         _ if live.unproven => found.warn("a new drop-in is being applied", AGAIN),
         _ => found.fail(
             "something else changed the drop-in since it was applied",
-            "put your own settings into /etc/dnsmasq.conf, and run `dns-manager reload` to restore \
-             the drop-in",
+            "put your own settings into /etc/dnsmasq.conf, and run `sudo dns-manager reload` to \
+             restore the drop-in",
         ),
     }
 }
@@ -652,7 +666,7 @@ fn check_answers(found: &mut Findings, answers: &Result<Answers>, failed: bool, 
         Ok(Answers::NoZones(Ok(()))) => {
             return found.warn(
                 "dnsmasq answers, but no zone is configured",
-                "add a `[[zones]]` entry to config.toml, and run `dns-manager reload`",
+                "add a `[[zones]]` entry to config.toml, and run `sudo dns-manager reload`",
             );
         }
         Ok(Answers::Zones(zones)) => zones,
@@ -735,7 +749,7 @@ fn check_config(found: &mut Findings, facts: &Facts) {
         Ok(candidate) if candidate == running => {}
         Ok(_) => found.warn(
             "config.toml was changed, and the daemon still uses the previous one",
-            "run `dns-manager reload`",
+            "run `sudo dns-manager reload`",
         ),
         Err(error @ ConfigError::Read { path, .. }) => found.fail(
             format!("{error}; the daemon could not start again"),
@@ -749,7 +763,7 @@ fn check_config(found: &mut Findings, facts: &Facts) {
                 "config.toml is invalid, and the daemon could not start again: {}",
                 error.to_string().trim_end()
             ),
-            "correct it, and run `dns-manager reload`",
+            "correct it, and run `sudo dns-manager reload`",
         ),
     }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dns_manager_core::config::{self, Config};
+use dns_manager_core::diagnostics::doctor::Doctor;
 use dns_manager_core::dns::apply::DnsManager;
 use dns_manager_core::dns::validate::SyntaxCheck;
 use dns_manager_core::dns::verify::Verifier;
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::access::Access;
 use super::control::{Api, ControlSocket};
+use super::doctor::SharedDoctor;
 use super::logging::{self, LogHandle};
 use super::notify;
 use super::reload::Reloader;
@@ -105,15 +107,23 @@ async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHand
         store,
         loaded,
         subsystems: vec![Arc::new(dns)],
-        units,
+        units: units.clone(),
         network: Arc::new(KernelNetwork),
         events: EventBus::default(),
     });
     let handle = reconciler.handle();
+    let doctor = SharedDoctor::new(Doctor {
+        paths: paths.clone(),
+        units,
+        status: handle.status(),
+        config: handle.config(),
+        verifier: Verifier::new(Doctor::ANSWER_TIMEOUT),
+    });
     let reloader = Reloader::new(paths.config_file, handle.clone());
     let api = Api {
         access: Access::new(socket_group, handle.config()),
         status: handle.status(),
+        doctor,
         reloader: reloader.clone(),
     };
     let mut status = handle.status();

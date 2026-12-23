@@ -105,7 +105,6 @@ impl Host {
         let verifier = Verifier::with_server(dns_server().await, Doctor::ANSWER_TIMEOUT);
         let mut host = Self {
             doctor: Doctor {
-                config_file: paths.config_file.clone(),
                 paths,
                 units: units.clone(),
                 status: status.subscribe(),
@@ -389,9 +388,14 @@ async fn holders_of_port_53_that_are_not_in_the_way() {
         assert_eq!(host.check("port-53").await.severity, Pass, "{address}");
     }
 
-    // The stub of systemd-resolved, and a dnsmasq for virtual machines.
-    host.listen(&[(STUB, 1), (BRIDGE, 2)], &[(STUB, 3)]);
-    host.reveal(1, 30, "systemd-resolve");
+    // A dnsmasq for virtual machines, which came later than ours.
+    host.listen(&[(LOCALHOST, 7), (LAN, 8), (BRIDGE, 2)], &[]);
+    host.reveal(2, 30, "other");
+    assert_eq!(host.check("port-53").await.severity, Pass);
+
+    // The stub of systemd-resolved.
+    host.listen(&[(STUB, 1)], &[(STUB, 3)]);
+    host.reveal(1, 31, "systemd-resolve");
     host.unit(units::DNSMASQ, "loaded", "inactive", true);
     let check = host.check("port-53").await;
     assert_check(&check, Pass, "free", "");
@@ -422,6 +426,17 @@ async fn foreign_holders_of_port_53_are_named() {
         "not held by dnsmasq.service, but by dnsmasq (pid 12)",
         "",
     );
+}
+
+#[tokio::test]
+async fn any_address_that_is_taken_keeps_dnsmasq_from_starting() {
+    let host = Host::healthy().await;
+    host.unit(units::DNSMASQ, "loaded", "failed", true);
+    host.listen(&[(BRIDGE, 2)], &[]);
+    let check = host.check("port-53").await;
+    let who = "held by a process that only root can see (uid 0) on udp 192.168.122.1:53";
+    assert_check(&check, Fail, who, UDP_HINT);
+    assert_check(&check, Fail, who, "except-interface=");
 }
 
 #[tokio::test(start_paused = true)]
