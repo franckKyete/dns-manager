@@ -13,7 +13,9 @@ use crate::error::{DaemonError, ErrorCode, Result};
 /// Asks dnsmasq itself whether it accepts a configuration file.
 ///
 /// The check covers the syntax of the file and of everything it includes. It does not open what
-/// `resolv-file` names, and does not bind any port.
+/// `resolv-file` names, and does not bind any port. It also accepts two settings in the main
+/// configuration that conflict with the drop-in: with `bind-interfaces` dnsmasq then refuses to
+/// start, and with `no-resolv` it ignores inherited upstreams.
 #[derive(Debug, Clone)]
 pub struct SyntaxCheck {
     program: PathBuf,

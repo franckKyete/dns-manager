@@ -59,6 +59,9 @@ impl Forwarding {
     /// file that exists is used so that the Zones keep working and dnsmasq picks up the servers
     /// later. Without any file this fails, because dnsmasq does not start when the directory of its
     /// `resolv-file` is missing.
+    ///
+    /// The file of systemd-resolved outlives the service until the next boot, so after resolved is
+    /// disabled this can pick servers that are out of date.
     pub fn resolve(upstreams: &Upstreams, paths: &Paths) -> Result<Self> {
         match upstreams {
             Upstreams::Servers(servers) => Ok(Self::Servers(servers.clone())),
