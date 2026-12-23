@@ -44,3 +44,22 @@ fn daemon_stub_fails_and_says_why() {
         .stdout("")
         .stderr(predicate::str::contains("not implemented"));
 }
+
+#[test]
+fn changes_need_root_and_a_confirmation() {
+    // Neither run gets as far as a change, whoever runs the tests.
+    let owner = std::fs::metadata("/proc/self").expect("procfs is mounted");
+    let (code, message) = match std::os::unix::fs::MetadataExt::uid(&owner) {
+        0 => (2, "error[invalid-request]"),
+        _ => (3, "error[forbidden]"),
+    };
+    for command in ["bootstrap", "teardown"] {
+        dns_manager()
+            .arg(command)
+            .write_stdin("y\n")
+            .assert()
+            .code(code)
+            .stdout("")
+            .stderr(predicate::str::contains(message).and(predicate::str::contains("hint: ")));
+    }
+}

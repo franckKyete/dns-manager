@@ -5,5 +5,8 @@
 pub const DNSMASQ: &str = "dnsmasq.service";
 pub const CADDY: &str = "caddy.service";
 
+/// The daemon itself, which bootstrap and teardown must not work against.
+pub const DAEMON: &str = "dns-manager.service";
+
 /// Every unit the daemon may reload or restart.
 pub const MANAGED: [&str; 2] = [DNSMASQ, CADDY];
