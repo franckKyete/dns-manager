@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::dnsmasq_conf::{ConfigFile, Includes, config_files, neighbours, option};
+use super::dnsmasq_conf::{AdminConfig, ConfigFile, Includes, config_files, neighbours, option};
 use super::{Host, Target};
 use crate::config::{self, Config, Upstreams};
 use crate::diagnostics::port_owner::{self, PortHolder};
@@ -131,7 +131,8 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         ));
     }
 
-    let files = config_files(&host.paths);
+    let AdminConfig { files, unreadable } = config_files(&host.paths);
+    warnings.extend(unreadable);
     if config.dns.upstreams == Upstreams::Inherit
         && let Some(problem) = no_resolv(&files)
     {
@@ -184,23 +185,19 @@ pub struct DnsmasqSettings {
     pub conflicts: Vec<Conflict>,
     /// Says where `no-resolv` is set, which makes dnsmasq ignore inherited upstreams.
     pub no_resolv: Option<String>,
+    /// Says which files could not be read, and why. They can hold anything of the above.
+    pub unreadable: Vec<String>,
 }
 
-/// Reads `/etc/dnsmasq.conf` and what it includes. Fails only if the main file cannot be read.
-pub fn dnsmasq_settings(paths: &Paths) -> Result<DnsmasqSettings> {
-    match fs::File::open(paths.host(Target::DnsmasqConf.as_str())) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            let operation = format!("cannot read {}", Target::DnsmasqConf);
-            return Err(DaemonError::io(operation, &error));
-        }
-        _ => {}
-    }
-    let files = config_files(paths);
-    Ok(DnsmasqSettings {
+/// Reads `/etc/dnsmasq.conf` and what it includes.
+pub fn dnsmasq_settings(paths: &Paths) -> DnsmasqSettings {
+    let AdminConfig { files, unreadable } = config_files(paths);
+    DnsmasqSettings {
         included: files.iter().any(ConfigFile::includes_managed_dir),
         conflicts: find_conflicts(&files),
         no_resolv: no_resolv(&files),
-    })
+        unreadable,
+    }
 }
 
 fn no_resolv(files: &[ConfigFile]) -> Option<String> {
@@ -223,7 +220,7 @@ fn read_config(paths: &Paths, warnings: &mut Vec<String>) -> Config {
 
 /// The packages the daemon works with, and whether they are installed.
 ///
-/// Reads the package database of pacman. Elsewhere, it looks for a program of each package.
+/// Reads the package database of pacman, and looks for a program of each package it does not list.
 pub fn packages(paths: &Paths) -> Vec<Package> {
     const PROGRAMS: [(&str, &str); 4] = [
         ("dnsmasq", "dnsmasq"),
@@ -246,13 +243,10 @@ pub fn packages(paths: &Paths) -> Vec<Package> {
                 let (package, version) = rest.rsplit_once('-')?;
                 (package == name).then(|| format!("{version}-{release}"))
             });
-            let installed = match &database {
-                Some(_) => version.is_some(),
-                None => has_program(paths, program),
-            };
             Package {
                 name,
-                installed,
+                // A package such as `dnsmasq-git` provides the program under another name.
+                installed: version.is_some() || has_program(paths, program),
                 version,
             }
         })
@@ -409,6 +403,12 @@ mod tests {
             ]
         );
         assert!(found[0].installed && !found[1].installed);
+
+        write(root.path(), "usr/bin/caddy", "");
+        let program = root.path().join("usr/bin/caddy");
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+        let caddy = packages(&Paths::with_root(root.path())).remove(1);
+        assert!(caddy.installed && caddy.version.is_none(), "caddy-security");
     }
 
     #[test]
@@ -473,7 +473,7 @@ mod tests {
         );
         let zone = "myapp.test".parse().unwrap();
         let paths = Paths::with_root(root.path());
-        let mentions = find_mentions(&paths, &config_files(&paths), &[&zone]);
+        let mentions = find_mentions(&paths, &config_files(&paths).files, &[&zone]);
         let found: Vec<_> = mentions
             .iter()
             .map(|m| (m.file.to_str().unwrap(), m.line, &*m.text))

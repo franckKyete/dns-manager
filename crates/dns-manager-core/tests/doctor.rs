@@ -4,7 +4,7 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use dns_manager_core::config::{self, Config};
@@ -259,9 +259,11 @@ async fn the_report_of_a_healthy_host_is_stable() {
                       ca-certificates-utils 20240618-1"),
                 pass("units", "dnsmasq.service is active and enabled; caddy.service is active, \
                       which does not matter yet"),
-                pass("port-53", "port 53 is in use, and dnsmasq answers on it"),
+                pass("port-53", "dnsmasq answers on 127.0.0.1:53; for other devices, only the open \
+                      socket for 192.0.2.42 was checked"),
                 pass("dropin-hash", "the drop-in is the one applied last"),
-                pass("dns-answers", "dnsmasq answers as it should for a.test, b.test"),
+                pass("dns-answers", "asked on 127.0.0.1, dnsmasq answers as it should for a.test, \
+                      b.test"),
                 pass("state", "the state was loaded without repair, and revision 4 is applied"),
                 pass("config", "config.toml is valid and in use"),
                 pass("address", "192.0.2.42 is advertised (default-route interface enp3s0)"),
@@ -381,7 +383,11 @@ async fn holders_of_port_53_that_are_not_in_the_way() {
     host.reveal(8, 12, "dnsmasq");
     host.reveal(9, 12, "dnsmasq");
     let check = host.check("port-53").await;
-    assert_check(&check, Pass, "held by dnsmasq", "");
+    assert_check(&check, Pass, "dnsmasq answers on 127.0.0.1:53", "");
+    for address in [ANY, LAN] {
+        host.listen(&[(LOCALHOST, 7), (address, 8)], &[]);
+        assert_eq!(host.check("port-53").await.severity, Pass, "{address}");
+    }
 
     // The stub of systemd-resolved, and a dnsmasq for virtual machines.
     host.listen(&[(STUB, 1), (BRIDGE, 2)], &[(STUB, 3)]);
@@ -439,14 +445,137 @@ async fn a_holder_that_only_root_can_see_has_no_pid() {
     let check = host.check("port-53").await;
     assert_check(
         &check,
-        Warn,
+        Fail,
         "tcp 0.0.0.0:53",
         "run sudo ss -ltnp 'sport = :53'",
     );
 
     host.listen(&[], &[]);
     let check = host.check("port-53").await;
-    assert_check(&check, Warn, "does not listen", "listen-address");
+    assert_check(
+        &check,
+        Fail,
+        "does not listen on 192.0.2.42",
+        "listen-address",
+    );
+}
+
+#[tokio::test]
+async fn a_dnsmasq_that_only_this_machine_can_reach() {
+    let mut host = Host::healthy().await;
+    // `listen-address=127.0.0.1`
+    host.listen(&[(LOCALHOST, 7), (BRIDGE, 8)], &[(LOCALHOST, 9), (LAN, 10)]);
+    let report = host.report().await;
+    let summary = "does not listen on 192.0.2.42, so other devices cannot ask it";
+    let check = find(&report, "port-53");
+    assert_check(&check, Fail, summary, "listen-address");
+    assert_eq!(find(&report, "dns-answers").severity, Pass);
+
+    // dnsmasq gets to know a new address a moment later.
+    host.facts(|facts| facts.set_desired(5, ["a.test".parse().unwrap()]));
+    assert_eq!(host.check("port-53").await.severity, Pass);
+
+    host.facts(|facts| {
+        facts.record_applied(DNS, 5, "x");
+        facts.set_address(AddressFacts {
+            address: ADDRESS,
+            reason: "last known address".into(),
+            degraded: Some("no LAN address yet".into()),
+            notice: None,
+        });
+    });
+    assert_eq!(host.check("port-53").await.severity, Pass);
+}
+
+#[tokio::test]
+async fn the_report_can_be_made_in_a_task() {
+    let host = Host::healthy().await;
+    let doctor = host.doctor.clone();
+    let report = tokio::spawn(async move { doctor.run().await }).await;
+    assert_eq!(report.unwrap().severity, Pass);
+}
+
+/// Units that look healthy, and an address that changes whenever the doctor asks about dnsmasq.
+struct MovingHost {
+    units: Arc<FakeUnits>,
+    status: Mutex<StatusPublisher>,
+    /// Taken one by one, from the end.
+    addresses: Mutex<Vec<Ipv4Addr>>,
+}
+
+#[async_trait]
+impl UnitController for MovingHost {
+    async fn unit_state(&self, unit: &str) -> Result<UnitState> {
+        if unit == units::DNSMASQ
+            && let Some(address) = self.addresses.lock().unwrap().pop()
+        {
+            self.status.lock().unwrap().update(|facts| {
+                facts.set_address(AddressFacts {
+                    address,
+                    reason: "default-route interface enp3s0".into(),
+                    degraded: None,
+                    notice: None,
+                });
+            });
+        }
+        self.units.unit_state(unit).await
+    }
+    async fn reload(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+    async fn restart(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+    async fn reload_or_restart(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+    async fn watch(&self) -> Result<BoxStream<'static, UnitStateChange>> {
+        unreachable!("the doctor looks once")
+    }
+    async fn start(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+    async fn stop(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+    async fn enable(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+    async fn disable(&self, _: &str) -> Result<()> {
+        unreachable!("the doctor changes nothing")
+    }
+}
+
+#[tokio::test]
+async fn a_change_during_the_checks_is_no_fault() {
+    let old = Ipv4Addr::new(192, 0, 2, 1);
+    let older = Ipv4Addr::new(192, 0, 2, 2);
+    for (addresses, severity) in [
+        // The first look compares with an address that was just replaced, the second is right.
+        (vec![ADDRESS], Pass),
+        // It does not come to rest.
+        (vec![ADDRESS, older], Warn),
+    ] {
+        let mut host = Host::healthy().await;
+        host.facts(|facts| {
+            facts.set_address(AddressFacts {
+                address: old,
+                reason: "default-route interface enp3s0".into(),
+                degraded: None,
+                notice: None,
+            });
+        });
+        let mut doctor = host.doctor.clone();
+        doctor.units = Arc::new(MovingHost {
+            units: host.units.clone(),
+            status: Mutex::new(host.status),
+            addresses: Mutex::new(addresses),
+        });
+        let report = doctor.run().await;
+        let check = find(&report, "dns-answers");
+        assert_eq!(check.severity, severity, "{check:?}");
+        assert_eq!(report.severity, severity, "{report:?}");
+    }
 }
 
 #[tokio::test]
@@ -580,7 +709,7 @@ async fn state() {
         facts.record_failed(DNS, error, true);
     });
     let check = host.check("state").await;
-    let summary = "revision 5 could not be applied: bad option";
+    let summary = "revision 5 is not applied: the last apply failed: bad option";
     assert_check(&check, Fail, summary, "fix it");
 }
 
@@ -611,6 +740,18 @@ async fn the_configuration_of_dnsmasq() {
         "does not include",
         "sudo dns-manager bootstrap",
     );
+
+    // Nobody can read a link to itself, not even root.
+    host.write(file, "conf-file=/etc/loop.conf\nbind-interfaces\n");
+    symlink("loop.conf", host.path("/etc/loop.conf")).unwrap();
+    let check = host.check("config").await;
+    let summary = "could not be checked completely: cannot read /etc/loop.conf";
+    assert_check(&check, Fail, summary, "let the user `dns-manager` read");
+    assert!(check.summary.contains("/etc/dnsmasq.conf:2"), "{check:?}");
+    assert!(!check.summary.contains("does not include"), "{check:?}");
+    host.write(file, &format!("{INCLUDE}conf-dir=/etc/loop.conf\n"));
+    assert_check(&host.check("config").await, Warn, summary, "");
+
     for option in ["bind-interfaces", "local-service", "local-ttl=5"] {
         host.write(file, &format!("{INCLUDE}{option}\n"));
         let check = host.check("config").await;

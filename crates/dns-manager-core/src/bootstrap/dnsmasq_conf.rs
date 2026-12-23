@@ -4,6 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -69,11 +70,15 @@ pub(super) struct ConfigFile {
 }
 
 impl ConfigFile {
-    fn read(paths: &Paths, path: PathBuf) -> Option<Self> {
+    /// `None` if there is no such file.
+    fn read(paths: &Paths, path: PathBuf) -> io::Result<Option<Self>> {
         let file = paths.host(&path);
         // Reading a FIFO would block.
-        let contents = file.is_file().then(|| fs::read(file).ok())??;
-        Some(Self { path, contents })
+        if !existing(fs::metadata(&file))?.is_some_and(|metadata| metadata.is_file()) {
+            return Ok(None);
+        }
+        let contents = existing(fs::read(file))?;
+        Ok(contents.map(|contents| Self { path, contents }))
     }
 
     /// Whether it makes dnsmasq read the live drop-in.
@@ -91,11 +96,23 @@ impl ConfigFile {
     }
 }
 
+/// What dnsmasq reads besides the drop-in.
+#[derive(Debug, Default)]
+pub(super) struct AdminConfig {
+    /// By path.
+    pub files: Vec<ConfigFile>,
+    /// Says which files and directories could not be read, and why.
+    pub unreadable: Vec<String>,
+}
+
 /// `/etc/dnsmasq.conf` and everything it includes, except the Managed Directory.
 ///
 /// Debian's service also passes a directory on the command line, which counts as included.
-pub(super) fn config_files(paths: &Paths) -> Vec<ConfigFile> {
-    let mut files: Vec<ConfigFile> = Vec::new();
+pub(super) fn config_files(paths: &Paths) -> AdminConfig {
+    let AdminConfig {
+        mut files,
+        mut unreadable,
+    } = AdminConfig::default();
     let mut pending = vec![PathBuf::from(Target::DnsmasqConf.as_str())];
     if let Ok(defaults) = fs::read_to_string(paths.host("/etc/default/dnsmasq"))
         && let Some(value) = defaults
@@ -103,20 +120,26 @@ pub(super) fn config_files(paths: &Paths) -> Vec<ConfigFile> {
             .filter_map(|line| line.trim().strip_prefix("CONFIG_DIR="))
             .next_back()
     {
-        pending.extend(IncludedDir::parse(unquoted(value.as_bytes())).files(paths));
+        let dir = IncludedDir::parse(unquoted(value.as_bytes()));
+        pending.extend(dir.files(paths, &mut unreadable));
     }
     while let Some(path) = pending.pop() {
         if files.iter().any(|file| file.path == path) {
             continue;
         }
-        let Some(file) = ConfigFile::read(paths, path) else {
-            continue;
+        let file = match ConfigFile::read(paths, path.clone()) {
+            Ok(Some(file)) => file,
+            Ok(None) => continue,
+            Err(error) => {
+                unreadable.push(cannot_read(&path, &error));
+                continue;
+            }
         };
         for (_, line) in file.lines() {
             match option(line) {
                 (b"conf-file", Some(value)) => pending.push(to_path(unquoted(value))),
                 (b"conf-dir", Some(value)) => {
-                    pending.extend(IncludedDir::parse(value).files(paths));
+                    pending.extend(IncludedDir::parse(value).files(paths, &mut unreadable));
                 }
                 _ => {}
             }
@@ -124,15 +147,19 @@ pub(super) fn config_files(paths: &Paths) -> Vec<ConfigFile> {
         files.push(file);
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+    unreadable.sort();
+    // Several files can include the same one.
+    unreadable.dedup();
+    AdminConfig { files, unreadable }
 }
 
 /// Files next to the Managed Directory, whether or not dnsmasq reads them.
 pub(super) fn neighbours(paths: &Paths) -> Vec<ConfigFile> {
     let dir = Path::new(Target::DropInParent.as_str());
     let mut files: Vec<_> = names_in(paths, dir)
+        .unwrap_or_default()
         .into_iter()
-        .filter_map(|name| ConfigFile::read(paths, dir.join(name)))
+        .filter_map(|name| ConfigFile::read(paths, dir.join(name)).ok()?)
         .collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
     files
@@ -175,12 +202,16 @@ impl<'a> IncludedDir<'a> {
             && !skipped.iter().any(|ending| name.ends_with(ending))
     }
 
-    fn files(&self, paths: &Paths) -> Vec<PathBuf> {
+    fn files(&self, paths: &Paths, unreadable: &mut Vec<String>) -> Vec<PathBuf> {
         if self.is_managed_dir() {
             return Vec::new();
         }
         let dir = to_path(self.dir);
-        names_in(paths, &dir)
+        let names = names_in(paths, &dir).unwrap_or_else(|error| {
+            unreadable.push(cannot_read(&dir, &error));
+            Vec::new()
+        });
+        names
             .into_iter()
             .filter(|name| self.selects(name.as_encoded_bytes()))
             .map(|name| dir.join(name))
@@ -188,12 +219,24 @@ impl<'a> IncludedDir<'a> {
     }
 }
 
-fn names_in(paths: &Paths, dir: &Path) -> Vec<OsString> {
-    fs::read_dir(paths.host(dir))
+/// Nothing if there is no such directory.
+fn names_in(paths: &Paths, dir: &Path) -> io::Result<Vec<OsString>> {
+    existing(fs::read_dir(paths.host(dir)))?
         .into_iter()
         .flatten()
-        .filter_map(|entry| Some(entry.ok()?.file_name()))
+        .map(|entry| Ok(entry?.file_name()))
         .collect()
+}
+
+fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn cannot_read(path: &Path, error: &io::Error) -> String {
+    format!("cannot read {}: {error}", path.display())
 }
 
 fn to_path(bytes: &[u8]) -> PathBuf {
@@ -339,14 +382,14 @@ mod tests {
         write("srv/no", "");
         let paths = Paths::with_root(root.path());
         let found = || -> Vec<_> {
-            let files = config_files(&paths).into_iter();
+            let files = config_files(&paths).files.into_iter();
             files.map(|file| file.path.display().to_string()).collect()
         };
         assert_eq!(
             found(),
             ["/etc/dnsmasq.conf", "/etc/more/a.conf", "/srv/deep"]
         );
-        let line = config_files(&paths)[1].lines().last().map(|(n, _)| n);
+        let line = config_files(&paths).files[1].lines().last().map(|(n, _)| n);
         assert_eq!(line, Some(3));
 
         write(

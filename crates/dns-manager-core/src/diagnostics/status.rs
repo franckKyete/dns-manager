@@ -135,11 +135,16 @@ pub struct SubsystemStatus {
 }
 
 impl SubsystemStatus {
-    fn failed(&self) -> bool {
+    pub(super) fn failed(&self) -> bool {
         matches!(
             self.last_result,
             Some(ApplyResult::Failed | ApplyResult::RolledBack)
         )
+    }
+
+    /// Whether `revision` is what was applied last.
+    pub(super) fn is_at(&self, revision: u64) -> bool {
+        self.applied_revision == Some(revision)
     }
 
     /// The unit state, if it is one in which the service does not serve.
@@ -412,7 +417,7 @@ impl StatusFacts {
 
     fn daemon_state(&self, warnings: &[Warning]) -> DaemonState {
         let up_to_date = self.node.advertised_address.is_some()
-            && self.subsystems.iter().all(|(_, s)| self.is_current(s));
+            && self.subsystems.iter().all(|(_, s)| s.is_at(self.revision));
         if warnings.iter().any(|warning| warning.id.degrades()) {
             DaemonState::Degraded
         } else if up_to_date {
@@ -422,15 +427,11 @@ impl StatusFacts {
         }
     }
 
-    fn is_current(&self, subsystem: &SubsystemStatus) -> bool {
-        subsystem.applied_revision == Some(self.revision)
-    }
-
     fn zone_statuses(&self) -> Vec<ZoneStatus> {
         let subsystem = &self.subsystems.dns;
         let dns = if subsystem.failed() || subsystem.inactive_unit_state().is_some() {
             ZoneDnsState::Failed
-        } else if self.is_current(subsystem) {
+        } else if subsystem.is_at(self.revision) {
             ZoneDnsState::Applied
         } else {
             ZoneDnsState::Pending
@@ -466,7 +467,7 @@ impl StatusFacts {
                     format!("{id}: the service is {state}"),
                 );
             }
-            if !self.is_current(subsystem) {
+            if !subsystem.is_at(self.revision) {
                 let desired = self.revision;
                 let message = match subsystem.applied_revision {
                     Some(applied) => {

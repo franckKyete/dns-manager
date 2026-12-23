@@ -73,8 +73,9 @@ impl Verifier {
         ttl: u32,
     ) -> Vec<Result<()>> {
         let deadline = Instant::now() + self.timeout;
-        stream::iter(zones)
-            .map(|zone| self.verify_zone(zone, address, ttl, deadline))
+        // With borrowed zones, the compiler cannot tell that the future is `Send`.
+        stream::iter(zones.to_vec())
+            .map(|zone| async move { self.verify_zone(&zone, address, ttl, deadline).await })
             .buffered(CONCURRENT_ZONES)
             .collect()
             .await

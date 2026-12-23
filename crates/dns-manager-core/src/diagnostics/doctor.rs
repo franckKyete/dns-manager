@@ -16,7 +16,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use super::port_owner::{self, PortHolder, Protocol};
-use super::status::{ApplyResult, StatusSnapshot, SubsystemStatus, WarningId};
+use super::status::{StatusSnapshot, SubsystemStatus, WarningId};
 use crate::bootstrap::{self, DnsmasqSettings, Package};
 use crate::config::{self, Config, ConfigError, Upstreams};
 use crate::dns::DropInFiles;
@@ -101,12 +101,21 @@ impl Doctor {
     /// How long to wait for dnsmasq, for all Zones together.
     pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
-    /// Runs every check. Takes a few seconds at most, and never fails as a whole: what cannot be
-    /// found out is reported by the check that needed it.
+    /// Runs every check. Takes a few seconds, 10 at most, and never fails as a whole: what cannot
+    /// be found out is reported by the check that needed it.
     pub async fn run(&self) -> DoctorReport {
+        let mut facts = self.gather().await;
+        if self.is_outdated(&facts) {
+            facts = self.gather().await;
+        }
+        // Facts from before and after a change contradict each other without anything being wrong.
+        let pending = is_pending(&facts.status) || self.is_outdated(&facts);
+        self.judge(&facts, pending)
+    }
+
+    async fn gather(&self) -> Facts {
         let status = self.status.borrow().clone();
         let config = self.config.borrow().clone();
-
         let (dnsmasq, caddy, resolved, answers, packages, holders, drop_in, files) = tokio::join!(
             self.unit(units::DNSMASQ),
             self.unit(units::CADDY),
@@ -125,25 +134,49 @@ impl Doctor {
                 move |doctor| Ok(doctor.config_files(&upstreams))
             }),
         );
+        Facts {
+            status,
+            config,
+            dnsmasq,
+            caddy,
+            resolved,
+            answers,
+            packages,
+            holders,
+            drop_in,
+            files,
+        }
+    }
 
+    /// Whether what the facts were compared with changed while they were gathered.
+    fn is_outdated(&self, facts: &Facts) -> bool {
+        let (then, now) = (&facts.status, self.status.borrow().clone());
+        then.daemon.revision != now.daemon.revision
+            || then.node.advertised_address != now.node.advertised_address
+            || then.zones != now.zones
+            || then.subsystems != now.subsystems
+            || facts.config != *self.config.borrow()
+    }
+
+    /// `pending` means that differences are to be expected, and settle by themselves.
+    fn judge(&self, facts: &Facts, pending: bool) -> DoctorReport {
+        let status = &facts.status;
         let checks = vec![
-            check("packages", |found| check_packages(found, &packages)),
-            check("units", |found| check_units(found, &dnsmasq, &caddy)),
-            check("port-53", |found| {
-                let advertised = status.node.advertised_address;
-                check_port(found, &holders, &dnsmasq, &answers, advertised)
+            check("packages", |found| check_packages(found, &facts.packages)),
+            check("units", |found| {
+                check_units(found, &facts.dnsmasq, &facts.caddy);
             }),
+            check("port-53", |found| check_port(found, facts, pending)),
             check("dropin-hash", |found| {
-                check_drop_in(found, &drop_in, &status.subsystems.dns, is_pending(&status))
+                check_drop_in(found, &facts.drop_in, &status.subsystems.dns, pending);
             }),
             check("dns-answers", |found| {
-                check_answers(found, &answers, &status);
+                let failed = status.subsystems.dns.failed();
+                check_answers(found, &facts.answers, failed, pending);
             }),
-            check("state", |found| check_state(found, &status, &self.paths)),
-            check("config", |found| {
-                check_config(found, &files, &config, &resolved);
-            }),
-            check("address", |found| check_address(found, &status)),
+            check("state", |found| check_state(found, status, &self.paths)),
+            check("config", |found| check_config(found, facts)),
+            check("address", |found| check_address(found, status)),
         ];
         DoctorReport {
             severity: checks
@@ -213,6 +246,21 @@ impl Doctor {
 
 // ---- facts ----
 
+/// What one look at the host found.
+struct Facts {
+    status: Arc<StatusSnapshot>,
+    /// The running configuration.
+    config: Arc<Config>,
+    dnsmasq: Result<UnitState>,
+    caddy: Result<UnitState>,
+    resolved: Result<UnitState>,
+    answers: Result<Answers>,
+    packages: Result<Vec<Package>>,
+    holders: Result<Vec<PortHolder>>,
+    drop_in: Result<LiveDropIn>,
+    files: Result<ConfigFiles>,
+}
+
 enum Answers {
     /// Whether dnsmasq answers at all.
     NoZones(Result<()>),
@@ -229,7 +277,7 @@ struct LiveDropIn {
 
 struct ConfigFiles {
     candidate: std::result::Result<Config, ConfigError>,
-    dnsmasq: Result<DnsmasqSettings>,
+    dnsmasq: DnsmasqSettings,
     forwarding: Result<Forwarding>,
 }
 
@@ -326,17 +374,10 @@ fn hint_of(error: &DaemonError, otherwise: &str) -> String {
     error.hint.clone().unwrap_or_else(|| otherwise.to_owned())
 }
 
-fn has_failed(dns: &SubsystemStatus) -> bool {
-    matches!(
-        dns.last_result,
-        Some(ApplyResult::Failed | ApplyResult::RolledBack)
-    )
-}
-
 /// The Desired State is about to be applied, so differences are to be expected.
 fn is_pending(status: &StatusSnapshot) -> bool {
     let dns = &status.subsystems.dns;
-    !has_failed(dns) && dns.applied_revision != Some(status.daemon.revision)
+    !dns.failed() && !dns.is_at(status.daemon.revision)
 }
 
 // ---- checks ----
@@ -418,38 +459,43 @@ fn check_units(found: &mut Findings, dnsmasq: &Result<UnitState>, caddy: &Result
 
 /// Only root sees who holds the sockets of other users, and dnsmasq runs as one. So a holder that
 /// cannot be seen counts as dnsmasq as long as nothing speaks against that.
-fn check_port(
-    found: &mut Findings,
-    holders: &Result<Vec<PortHolder>>,
-    dnsmasq: &Result<UnitState>,
-    answers: &Result<Answers>,
-    advertised: Option<Ipv4Addr>,
-) {
-    let holders = match holders {
+fn check_port(found: &mut Findings, facts: &Facts, pending: bool) {
+    let unit = units::DNSMASQ;
+    let holders = match &facts.holders {
         Ok(holders) => holders,
         Err(error) => {
             let error = error.clone().with_hint(port_hint(true));
             return found.unknown(&error);
         }
     };
+    let node = &facts.status.node;
+    let advertised = node.advertised_address.map(IpAddr::from);
     // With `bind-dynamic`, dnsmasq has one socket per address and does without those it cannot get.
     // So the stub of systemd-resolved on 127.0.0.53, or a dnsmasq for virtual machines on their
     // bridge, is not in its way.
     let is_needed = |ip: IpAddr| {
-        let ip = ip.to_canonical();
         ip.is_unspecified() || ip == Ipv4Addr::LOCALHOST || advertised.is_some_and(|a| ip == a)
     };
-    let is_active = dnsmasq.as_ref().is_ok_and(UnitState::is_active);
-    let is_down = dnsmasq
-        .as_ref()
-        .is_ok_and(|state| matches!(state.active.as_str(), "inactive" | "failed"));
+    let (is_active, is_down) = facts.dnsmasq.as_ref().map_or((false, false), |state| {
+        let is_down = matches!(state.active.as_str(), "inactive" | "failed");
+        (state.is_active(), is_down)
+    });
+    // Whether dnsmasq answers on 127.0.0.1 as it should, if that is known.
+    let answers = match &facts.answers {
+        Ok(Answers::NoZones(result)) => Some(result.is_ok()),
+        Ok(Answers::Zones(zones)) => Some(zones.iter().all(|(_, result)| result.is_ok())),
+        Ok(Answers::NoAddress) | Err(_) => None,
+    };
 
-    let (mut held, mut foreign, mut unseen) = (false, Vec::new(), Vec::new());
+    let (mut foreign, mut unseen, mut open) = (Vec::new(), Vec::new(), Vec::new());
     for holder in holders {
-        if !is_needed(holder.socket.address.ip()) {
+        let ip = holder.socket.address.ip().to_canonical();
+        if !is_needed(ip) {
             continue;
         }
-        held = true;
+        if holder.socket.protocol == Protocol::Udp {
+            open.push(ip);
+        }
         if holder.processes.is_empty() {
             unseen.push(holder);
         } else if is_down || !holder.processes.iter().any(|p| p.name == "dnsmasq") {
@@ -459,26 +505,14 @@ fn check_port(
 
     if !foreign.is_empty() {
         found.fail(
+            format!("port 53 is not held by {unit}, but by {}", list(&foreign)),
             format!(
-                "port 53 is not held by {}, but by {}",
-                units::DNSMASQ,
-                list(&foreign)
-            ),
-            format!(
-                "stop that service or keep it off port 53, then run `sudo systemctl restart {}`",
-                units::DNSMASQ
+                "stop that service or keep it off port 53, then run `sudo systemctl restart {unit}`"
             ),
         );
     }
-    let (good, bad) = match answers {
-        Ok(Answers::NoZones(result)) => (result.is_ok(), result.is_err()),
-        Ok(Answers::NoAddress) | Err(_) => (false, false),
-        Ok(Answers::Zones(zones)) => {
-            let good = zones.iter().all(|(_, result)| result.is_ok());
-            (good, !good)
-        }
-    };
-    if !unseen.is_empty() && !good && !(is_active && !bad) {
+    let may_be_dnsmasq = answers.unwrap_or(is_active);
+    if !unseen.is_empty() && !may_be_dnsmasq {
         let has_udp = unseen.iter().any(|h| h.socket.protocol == Protocol::Udp);
         let holders = list(&unseen);
         if is_down {
@@ -493,21 +527,36 @@ fn check_port(
             );
         }
     }
-    if !held && is_active && !good {
-        found.warn(
+
+    // The daemon can only send queries to 127.0.0.1, so for other devices it has to do with
+    // looking at the sockets. Without a LAN address, the `address` check has the better message.
+    let lan = advertised.filter(|ip| !ip.is_loopback() && node.degraded_reason.is_none());
+    let is_open = |address: IpAddr| open.iter().any(|ip| ip.is_unspecified() || *ip == address);
+    if is_active
+        && !pending
+        && let Some(lan) = lan.filter(|lan| !is_open(*lan))
+    {
+        found.fail(
             format!(
-                "{} is active, but does not listen on port 53",
-                units::DNSMASQ
+                "{unit} is active, but does not listen on {lan}, so other devices cannot ask it"
             ),
-            "look for `port`, `interface`, and `listen-address` in /etc/dnsmasq.conf and what it \
-             includes",
+            "look for `listen-address`, `interface`, `except-interface`, and `port` in \
+             /etc/dnsmasq.conf and what it includes",
         );
     }
-    found.pass(match (held, unseen.is_empty()) {
-        (false, _) => "port 53 is free where dnsmasq needs it",
-        (true, true) => "port 53 is held by dnsmasq",
-        (true, false) if good => "port 53 is in use, and dnsmasq answers on it",
-        (true, false) => "port 53 is in use, and dnsmasq is active",
+
+    let lan = lan.filter(|lan| is_open(*lan));
+    let other_devices = lan.map_or(String::new(), |lan| {
+        format!("; for other devices, only the open socket for {lan} was checked")
+    });
+    found.pass(if open.is_empty() && unseen.is_empty() {
+        "port 53 is free where dnsmasq needs it".to_owned()
+    } else if answers == Some(true) {
+        format!("dnsmasq answers on 127.0.0.1:53{other_devices}")
+    } else if unseen.is_empty() {
+        "port 53 is held by dnsmasq".to_owned()
+    } else {
+        "port 53 is in use, and dnsmasq is active".to_owned()
     });
 }
 
@@ -548,7 +597,7 @@ fn check_drop_in(
         Ok(live) => live,
         Err(error) => return found.unknown(error),
     };
-    let wait = if has_failed(dns) { SEE_STATE } else { AGAIN };
+    let wait = if dns.failed() { SEE_STATE } else { AGAIN };
     match (&dns.artifact_hash, &live.hash) {
         (None, Some(_)) => found.warn(
             "nothing was applied yet since the daemon started, so there is nothing to compare the \
@@ -571,13 +620,12 @@ fn check_drop_in(
             }
             found.pass("the drop-in is the one applied last");
         }
-        _ if has_failed(dns) => found.fail(
+        _ if pending => found.warn("a new drop-in is being applied", AGAIN),
+        _ if dns.failed() => found.fail(
             "the drop-in is not the one applied last, and could not be restored",
             SEE_STATE,
         ),
-        _ if live.unproven || pending => {
-            found.warn("a new drop-in is being applied", AGAIN);
-        }
+        _ if live.unproven => found.warn("a new drop-in is being applied", AGAIN),
         _ => found.fail(
             "something else changed the drop-in since it was applied",
             "put your own settings into /etc/dnsmasq.conf, and run `dns-manager reload` to restore \
@@ -586,7 +634,7 @@ fn check_drop_in(
     }
 }
 
-fn check_answers(found: &mut Findings, answers: &Result<Answers>, status: &StatusSnapshot) {
+fn check_answers(found: &mut Findings, answers: &Result<Answers>, failed: bool, pending: bool) {
     let zones = match answers {
         Err(error) => return found.unknown(error),
         Ok(Answers::NoAddress) => {
@@ -594,6 +642,9 @@ fn check_answers(found: &mut Findings, answers: &Result<Answers>, status: &Statu
                 "no address is selected yet that the zones could have",
                 AGAIN,
             );
+        }
+        Ok(Answers::NoZones(Err(error))) if pending => {
+            return found.warn(error.to_string(), AGAIN);
         }
         Ok(Answers::NoZones(Err(error))) => {
             return found.fail(error.to_string(), hint_of(error, LOG));
@@ -610,7 +661,7 @@ fn check_answers(found: &mut Findings, answers: &Result<Answers>, status: &Statu
     let Some(first) = errors.first() else {
         let names: Vec<_> = zones.iter().map(|(zone, _)| zone.as_str()).collect();
         return found.pass(format!(
-            "dnsmasq answers as it should for {}",
+            "asked on 127.0.0.1, dnsmasq answers as it should for {}",
             names.join(", ")
         ));
     };
@@ -624,9 +675,9 @@ fn check_answers(found: &mut Findings, answers: &Result<Answers>, status: &Statu
     if errors.len() > LISTED_ZONES {
         summary.push_str("; and so on");
     }
-    if is_pending(status) {
+    if pending {
         found.warn(summary, AGAIN);
-    } else if has_failed(&status.subsystems.dns) {
+    } else if failed {
         found.fail(summary, SEE_STATE);
     } else {
         found.fail(summary, hint_of(first, LOG));
@@ -656,27 +707,26 @@ fn check_state(found: &mut Findings, status: &StatusSnapshot, paths: &Paths) {
             _ => {}
         }
     }
-    if has_failed(dns) {
+    if dns.failed() {
         let (cause, hint) = match &dns.last_error {
             Some(error) => (format!(": {error}"), hint_of(error, LOG)),
             None => (String::new(), LOG.to_owned()),
         };
-        found.fail(
-            format!("revision {revision} could not be applied{cause}"),
-            hint,
-        );
+        // The error can be older than the revision.
+        let consequence = if dns.is_at(revision) {
+            String::new()
+        } else {
+            format!("revision {revision} is not applied: ")
+        };
+        found.fail(format!("{consequence}the last apply failed{cause}"), hint);
     } else if is_pending(status) {
         found.warn(format!("revision {revision} is not applied yet"), AGAIN);
     }
 }
 
-fn check_config(
-    found: &mut Findings,
-    files: &Result<ConfigFiles>,
-    running: &Config,
-    resolved: &Result<UnitState>,
-) {
-    let files = match files {
+fn check_config(found: &mut Findings, facts: &Facts) {
+    let running = &*facts.config;
+    let files = match &facts.files {
         Ok(files) => files,
         Err(error) => return found.unknown(error),
     };
@@ -704,36 +754,42 @@ fn check_config(
     }
 
     let inherits = running.dns.upstreams == Upstreams::Inherit;
-    match &files.dnsmasq {
-        Ok(settings) => {
-            if !settings.included {
-                found.fail(
-                    "/etc/dnsmasq.conf does not include the drop-in",
-                    "run `sudo dns-manager bootstrap`",
-                );
-            }
-            for conflict in &settings.conflicts {
-                found.fail(
-                    conflict.to_string(),
-                    format!(
-                        "remove that line, and run `sudo systemctl restart {}`",
-                        units::DNSMASQ
-                    ),
-                );
-            }
-            if let Some(problem) = settings.no_resolv.as_ref().filter(|_| inherits) {
-                found.warn(
-                    problem,
-                    "remove that line, or list the servers in `dns.upstreams`",
-                );
-            }
-        }
-        Err(error) => found.unknown(error),
+    let settings = &files.dnsmasq;
+    for problem in &settings.unreadable {
+        found.warn(
+            format!("the settings of dnsmasq could not be checked completely: {problem}"),
+            "let the user `dns-manager` read that file, or look there for `bind-interfaces`, \
+             `local-service`, `local-ttl`, and `no-resolv` yourself",
+        );
+    }
+    if !settings.included && settings.unreadable.is_empty() {
+        found.fail(
+            "/etc/dnsmasq.conf does not include the drop-in",
+            "run `sudo dns-manager bootstrap`",
+        );
+    }
+    for conflict in &settings.conflicts {
+        found.fail(
+            conflict.to_string(),
+            format!(
+                "remove that line, and run `sudo systemctl restart {}`",
+                units::DNSMASQ
+            ),
+        );
+    }
+    if let Some(problem) = settings.no_resolv.as_ref().filter(|_| inherits) {
+        found.warn(
+            problem,
+            "remove that line, or list the servers in `dns.upstreams`",
+        );
     }
     match &files.forwarding {
         Err(error) => found.fail(error.to_string(), hint_of(error, LOG)),
         Ok(Forwarding::ResolvFile(file @ ResolvFile::SystemdResolved))
-            if resolved.as_ref().is_ok_and(|state| !state.is_active()) =>
+            if facts
+                .resolved
+                .as_ref()
+                .is_ok_and(|state| !state.is_active()) =>
         {
             found.warn(
                 format!(
