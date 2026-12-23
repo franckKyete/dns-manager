@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>dns-manager: Core Event Loop & Reconciler Pipeline Prototype</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card-bg: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0284c7;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      line-height: 1.5;
+      padding: 2rem;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+
+    header {
+      margin-bottom: 2rem;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 1.5rem;
+    }
+
+    h1 { font-size: 1.75rem; font-weight: 700; color: var(--accent); margin-bottom: 0.5rem; }
+    .subtitle { color: var(--text-muted); font-size: 1rem; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1.5rem;
+      margin-bottom: 2rem;
+    }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      padding: 1.25rem;
+    }
+
+    .card h2 {
+      font-size: 1.1rem;
+      font-weight: 600;
+      margin-bottom: 1rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: var(--text);
+    }
+
+    .badge {
+      font-size: 0.75rem;
+      padding: 0.2rem 0.5rem;
+      border-radius: 0.25rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .badge-idle { background: #334155; color: #94a3b8; }
+    .badge-running { background: #0369a1; color: #38bdf8; }
+    .badge-success { background: #14532d; color: #4ade80; }
+    .badge-error { background: #7f1d1d; color: #f87171; }
+
+    /* Pipeline tracker */
+    .pipeline-steps {
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    .step-node {
+      flex: 1;
+      padding: 0.5rem;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 0.25rem;
+      text-align: center;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      transition: all 0.2s ease;
+    }
+    .step-node.active {
+      border-color: var(--accent);
+      background: #0369a1;
+      color: #fff;
+    }
+    .step-node.passed {
+      border-color: var(--success);
+      color: var(--success);
+    }
+    .step-node.failed {
+      border-color: var(--danger);
+      background: #7f1d1d;
+      color: #fca5a5;
+    }
+
+    /* Actions and Tabs */
+    .actions-panel {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-top: 1rem;
+    }
+
+    button {
+      background: #334155;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 0.6rem 1rem;
+      border-radius: 0.375rem;
+      font-size: 0.875rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    button:hover { background: #475569; }
+    button.btn-primary { background: var(--accent); color: #0f172a; font-weight: 600; border-color: var(--accent); }
+    button.btn-primary:hover { background: var(--accent-hover); }
+    button.btn-danger { background: #991b1b; border-color: var(--danger); }
+    button.btn-danger:hover { background: var(--danger); }
+
+    /* Tabs */
+    .tabs-header {
+      display: flex;
+      gap: 0.5rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 1rem;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 0.5rem 1rem;
+      color: var(--text-muted);
+    }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* Log and State viewers */
+    pre, code {
+      font-family: var(--font-mono);
+      font-size: 0.825rem;
+    }
+    .state-dump {
+      background: #0b1120;
+      padding: 0.75rem;
+      border-radius: 0.25rem;
+      border: 1px solid var(--border);
+      max-height: 260px;
+      overflow-y: auto;
+      color: #e2e8f0;
+    }
+    .log-stream {
+      background: #0b1120;
+      padding: 0.75rem;
+      border-radius: 0.25rem;
+      border: 1px solid var(--border);
+      height: 200px;
+      overflow-y: auto;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: #cbd5e1;
+    }
+    .log-entry { margin-bottom: 0.25rem; }
+    .log-info { color: #38bdf8; }
+    .log-success { color: #4ade80; }
+    .log-warn { color: #fbbf24; }
+    .log-error { color: #f87171; }
+
+    .scenario-desc {
+      background: #0f172a;
+      border-left: 3px solid var(--accent);
+      padding: 0.75rem;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+      color: #cbd5e1;
+    }
+    .scenario-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+    .step-item {
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      padding: 0.5rem;
+      background: #0f172a;
+      border-radius: 0.25rem;
+      border: 1px solid var(--border);
+    }
+    .step-item.current {
+      border-color: var(--accent);
+      background: #1e293b;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>dns-manager: Core Event Loop & Reconciler Pipeline Prototype</h1>
+    <p class="subtitle">
+      Investigating Issue #5: How the single-writer core loop and reconciler pipeline 
+      (Plan &rarr; Render &rarr; Validate &rarr; Swap &rarr; Apply &rarr; Verify &rarr; Rollback) 
+      operate with asynchronous Tokio channels and atomic crash consistency.
+    </p>
+  </header>
+
+  <!-- Reconciler Status & Stage Tracker -->
+  <div class="card" style="margin-bottom: 1.5rem;">
+    <h2>
+      <span>Reconciler Pipeline State</span>
+      <span id="reconcilerBadge" class="badge badge-idle">Idle (Revision 1)</span>
+    </h2>
+    <div class="pipeline-steps">
+      <div id="step-plan" class="step-node">1. Plan</div>
+      <div id="step-render" class="step-node">2. Render</div>
+      <div id="step-validate" class="step-node">3. Validate</div>
+      <div id="step-swap" class="step-node">4. Swap</div>
+      <div id="step-apply" class="step-node">5. Apply</div>
+      <div id="step-verify" class="step-node">6. Verify</div>
+      <div id="step-commit" class="step-node">7. Commit</div>
+    </div>
+    <div style="font-size: 0.85rem; color: var(--text-muted); display: flex; justify-content: space-between;">
+      <span><strong>Desired Revision:</strong> <span id="val-desired-rev">1</span></span>
+      <span><strong>Applied Revision:</strong> <span id="val-applied-rev">1</span></span>
+      <span><strong>Advertised IP:</strong> <span id="val-adv-ip">192.168.1.100</span></span>
+      <span><strong>Coalesce Window:</strong> <span id="val-coalesce">0ms active</span></span>
+    </div>
+  </div>
+
+  <div class="grid">
+    <!-- State Panels -->
+    <div class="card">
+      <h2>Active Routes in Desired State</h2>
+      <pre id="stateView" class="state-dump"></pre>
+    </div>
+
+    <!-- Live Artifacts / Applied View -->
+    <div class="card">
+      <h2>Applied Data Plane Artifacts</h2>
+      <div style="margin-bottom: 0.5rem; font-size: 0.85rem; font-weight: 600; color: var(--accent);">dnsmasq Drop-in:</div>
+      <pre id="dnsmasqView" class="state-dump" style="max-height: 100px; margin-bottom: 0.75rem;"></pre>
+      <div style="margin-bottom: 0.5rem; font-size: 0.85rem; font-weight: 600; color: var(--accent);">Caddy Sites Directory:</div>
+      <pre id="caddyView" class="state-dump" style="max-height: 110px;"></pre>
+    </div>
+  </div>
+
+  <!-- Interactive Controls: Guided Walkthroughs vs Free Play -->
+  <div class="card" style="margin-bottom: 1.5rem;">
+    <div class="tabs-header">
+      <button class="tab-btn active" onclick="switchTab('scenarios')">Guided Scenarios</button>
+      <button class="tab-btn" onclick="switchTab('freeplay')">Free-Play Controls</button>
+    </div>
+
+    <!-- Scenarios View -->
+    <div id="tab-scenarios">
+      <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
+        <button onclick="loadScenario(1)">Scenario 1: Route Registration & Coalescing</button>
+        <button onclick="loadScenario(2)">Scenario 2: Address Change Detection</button>
+        <button onclick="loadScenario(3)">Scenario 3: Route Quarantine on Bad Syntax</button>
+        <button onclick="loadScenario(4)">Scenario 4: Apply Failure & Rollback</button>
+      </div>
+
+      <div id="scenarioBox" class="scenario-desc"></div>
+      <div id="scenarioSteps" class="scenario-steps"></div>
+    </div>
+
+    <!-- Free-Play View -->
+    <div id="tab-freeplay" style="display: none;">
+      <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.75rem;">
+        Dispatch individual asynchronous events into the core loop queue to observe state machine transitions:
+      </p>
+      <div class="actions-panel">
+        <button class="btn-primary" onclick="dispatchRegister('app.myapp.test', 3000, false)">+ Register Route (app.myapp.test)</button>
+        <button class="btn-primary" onclick="dispatchRegister('api.myapp.test', 4000, false)">+ Register Route (api.myapp.test)</button>
+        <button onclick="dispatchBurst(5)">+ Burst Register (5 routes in 50ms)</button>
+        <button class="btn-danger" onclick="dispatchRegister('broken.myapp.test', 8080, true)">+ Register Invalid Route (Triggers Quarantine)</button>
+        <button onclick="dispatchAddressChange('192.168.1.188')">Network IP Change &rarr; 192.168.1.188</button>
+        <button onclick="dispatchUnregister('app.myapp.test')">- Unregister app.myapp.test</button>
+        <button class="btn-danger" onclick="dispatchFailingApply()">Simulate Caddy Apply Failure</button>
+        <button onclick="resetState()">Reset to Initial State</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Event Log -->
+  <div class="card">
+    <h2>Event & Pipeline Execution Stream</h2>
+    <div id="logStream" class="log-stream"></div>
+  </div>
+
+  <script>
+    // Pure Logic Module for Core State Machine & Pipeline
+    class DnsManagerCore {
+      constructor() {
+        this.reset();
+      }
+
+      reset() {
+        this.desiredState = {
+          schema_version: 1,
+          revision: 1,
+          updated_at: new Date().toISOString(),
+          advertised_ip: "192.168.1.100",
+          zones: ["myapp.test"],
+          routes: new Map([
+            ["initial.myapp.test", {
+              hostname: "initial.myapp.test",
+              upstream: "http://127.0.0.1:8000",
+              owner: { uid: 1000, label: "user" },
+              state: "healthy"
+            }]
+          ]),
+          port_allocations: new Map([[8000, "initial.myapp.test"]])
+        };
+
+        this.appliedState = {
+          revision: 1,
+          advertised_ip: "192.168.1.100",
+          dnsmasq_records: ["address=/myapp.test/192.168.1.100"],
+          caddy_snippets: new Map([
+            ["initial.myapp.test", "initial.myapp.test {\n  tls internal\n  reverse_proxy 127.0.0.1:8000\n}"]
+          ]),
+          quarantined_routes: new Map()
+        };
+
+        this.eventQueue = [];
+        this.isReconciling = false;
+        this.coalesceTimer = null;
+        this.simulateApplyFail = false;
+      }
+
+      submitEvent(event) {
+        this.eventQueue.push(event);
+        log(`[Core] Event enqueued: ${event.type}`, "log-info");
+        this.processQueue();
+      }
+
+      processQueue() {
+        if (this.eventQueue.length === 0) return;
+
+        // Process queue into desired state
+        let mutated = false;
+        while (this.eventQueue.length > 0) {
+          const ev = this.eventQueue.shift();
+          switch (ev.type) {
+            case "REGISTER_ROUTE":
+              this.desiredState.routes.set(ev.hostname, {
+                hostname: ev.hostname,
+                upstream: `http://127.0.0.1:${ev.port}`,
+                owner: { uid: ev.uid || 1000, label: "dev" },
+                state: "pending",
+                hasSyntaxError: ev.hasSyntaxError || false
+              });
+              this.desiredState.port_allocations.set(ev.port, ev.hostname);
+              this.desiredState.revision++;
+              mutated = true;
+              log(`[Core] Route registered in desired state: ${ev.hostname} (Rev ${this.desiredState.revision})`, "log-info");
+              break;
+
+            case "UNREGISTER_ROUTE":
+              if (this.desiredState.routes.has(ev.hostname)) {
+                this.desiredState.routes.delete(ev.hostname);
+                this.desiredState.revision++;
+                mutated = true;
+                log(`[Core] Route removed: ${ev.hostname} (Rev ${this.desiredState.revision})`, "log-info");
+              }
+              break;
+
+            case "ADDRESS_CHANGED":
+              this.desiredState.advertised_ip = ev.newIp;
+              this.desiredState.revision++;
+              mutated = true;
+              log(`[Core] Advertised IP changed to ${ev.newIp} (Rev ${this.desiredState.revision})`, "log-warn");
+              break;
+          }
+        }
+
+        if (mutated) {
+          this.triggerReconcilerWithCoalescing();
+        }
+      }
+
+      triggerReconcilerWithCoalescing() {
+        if (this.coalesceTimer) return;
+
+        setCoalesceIndicator("Coalescing burst (200ms)...");
+        this.coalesceTimer = setTimeout(async () => {
+          this.coalesceTimer = null;
+          setCoalesceIndicator("Idle");
+          await this.runReconciliationPipeline();
+        }, 200);
+      }
+
+      async runReconciliationPipeline() {
+        if (this.isReconciling) return;
+        this.isReconciling = true;
+
+        const targetRev = this.desiredState.revision;
+        setPipelineStatus("Reconciling...", "badge-running");
+        log(`[Reconciler] Starting 7-step convergence pipeline for target revision ${targetRev}`, "log-info");
+
+        try {
+          // 1. Plan
+          await this.pipelineStep("plan", 150);
+          const needsDns = this.appliedState.advertised_ip !== this.desiredState.advertised_ip;
+          const needsCaddy = this.appliedState.revision < targetRev;
+          log(`[Reconciler:Plan] Plan computed: needsDns=${needsDns}, needsCaddy=${needsCaddy}`, "log-info");
+
+          // 2. Render
+          await this.pipelineStep("render", 150);
+          const stagedCaddy = new Map();
+          const stagedQuarantined = new Map();
+
+          for (const [hostname, route] of this.desiredState.routes.entries()) {
+            if (route.hasSyntaxError) {
+              stagedQuarantined.set(hostname, "Error: Invalid reverse_proxy syntax at line 2");
+            } else {
+              stagedCaddy.set(hostname, `${hostname} {\n  tls internal\n  reverse_proxy ${route.upstream.replace('http://', '')}\n}`);
+            }
+          }
+          log(`[Reconciler:Render] Staged ${stagedCaddy.size} Caddyfile snippets into staging dir`, "log-info");
+
+          // 3. Validate
+          await this.pipelineStep("validate", 200);
+          if (stagedQuarantined.size > 0) {
+            for (const [h, err] of stagedQuarantined) {
+              log(`[Reconciler:Validate] QUARANTINE: Snippet for ${h} failed validation: ${err}`, "log-error");
+              this.appliedState.quarantined_routes.set(h, err);
+            }
+          }
+          log(`[Reconciler:Validate] Staged bundle syntax validation PASSED`, "log-success");
+
+          // 4. Swap
+          await this.pipelineStep("swap", 150);
+          log(`[Reconciler:Swap] Atomic directory symlink swap (staging -> sites-enabled)`, "log-info");
+
+          // 5. Apply
+          await this.pipelineStep("apply", 250);
+          if (this.simulateApplyFail) {
+            this.simulateApplyFail = false;
+            throw new Error("Caddy Admin API POST /load returned 500 Internal Error (simulated)");
+          }
+          log(`[Reconciler:Apply] Admin API POST /load completed with HTTP 200`, "log-success");
+
+          // 6. Verify
+          await this.pipelineStep("verify", 200);
+          log(`[Reconciler:Verify] Probed local listeners: port 53 NXDOMAIN check OK, port 80/443 Host routing OK`, "log-success");
+
+          // 7. Commit
+          await this.pipelineStep("commit", 150);
+          this.appliedState.revision = targetRev;
+          this.appliedState.advertised_ip = this.desiredState.advertised_ip;
+          this.appliedState.caddy_snippets = stagedCaddy;
+          this.appliedState.dnsmasq_records = [`address=/myapp.test/${this.appliedState.advertised_ip}`];
+
+          log(`[Reconciler:Commit] Applied revision converged to ${targetRev}`, "log-success");
+          setPipelineStatus(`Converged (Rev ${targetRev})`, "badge-success");
+
+        } catch (err) {
+          log(`[Reconciler:ERROR] Pipeline failed: ${err.message}. Initiating ROLLBACK!`, "log-error");
+          await this.pipelineRollback();
+        } finally {
+          this.isReconciling = false;
+          updateUI();
+        }
+      }
+
+      async pipelineStep(stepId, delay) {
+        document.querySelectorAll('.step-node').forEach(el => el.classList.remove('active'));
+        const el = document.getElementById(`step-${stepId}`);
+        if (el) el.classList.add('active');
+        await new Promise(r => setTimeout(r, delay));
+        if (el) {
+          el.classList.remove('active');
+          el.classList.add('passed');
+        }
+      }
+
+      async pipelineRollback() {
+        document.querySelectorAll('.step-node').forEach(el => {
+          el.classList.remove('active', 'passed');
+          el.classList.add('failed');
+        });
+        log(`[Reconciler:Rollback] Swapping symlink back to previous known-good generation`, "log-warn");
+        await new Promise(r => setTimeout(r, 300));
+        log(`[Reconciler:Rollback] Triggering Caddy POST /load with previous configuration`, "log-warn");
+        setPipelineStatus(`Rolled Back to Rev ${this.appliedState.revision}`, "badge-error");
+      }
+    }
+
+    const core = new DnsManagerCore();
+
+    // UI Helper Functions
+    function log(msg, type = "") {
+      const stream = document.getElementById('logStream');
+      const time = new Date().toLocaleTimeString();
+      const div = document.createElement('div');
+      div.className = `log-entry ${type}`;
+      div.textContent = `[${time}] ${msg}`;
+      stream.appendChild(div);
+      stream.scrollTop = stream.scrollHeight;
+    }
+
+    function setPipelineStatus(text, badgeClass) {
+      const b = document.getElementById('reconcilerBadge');
+      b.textContent = text;
+      b.className = `badge ${badgeClass}`;
+    }
+
+    function setCoalesceIndicator(text) {
+      document.getElementById('val-coalesce').textContent = text;
+    }
+
+    function updateUI() {
+      document.getElementById('val-desired-rev').textContent = core.desiredState.revision;
+      document.getElementById('val-applied-rev').textContent = core.appliedState.revision;
+      document.getElementById('val-adv-ip').textContent = core.desiredState.advertised_ip;
+
+      // Desired state dump
+      const routesObj = {};
+      for (const [k, v] of core.desiredState.routes.entries()) {
+        routesObj[k] = { upstream: v.upstream, state: v.state, syntax_error: v.hasSyntaxError || false };
+      }
+      document.getElementById('stateView').textContent = JSON.stringify({
+        schema_version: core.desiredState.schema_version,
+        revision: core.desiredState.revision,
+        advertised_ip: core.desiredState.advertised_ip,
+        routes: routesObj,
+        allocated_ports: Object.fromEntries(core.desiredState.port_allocations)
+      }, null, 2);
+
+      // Applied dnsmasq
+      document.getElementById('dnsmasqView').textContent = core.appliedState.dnsmasq_records.join('\n');
+
+      // Applied Caddy
+      const caddySnippets = [];
+      for (const [k, v] of core.appliedState.caddy_snippets.entries()) {
+        caddySnippets.push(`# sites-enabled/${k}.caddy\n${v}`);
+      }
+      if (core.appliedState.quarantined_routes.size > 0) {
+        caddySnippets.push(`\n# --- QUARANTINED (sites-quarantine/) ---`);
+        for (const [k, err] of core.appliedState.quarantined_routes.entries()) {
+          caddySnippets.push(`# ${k}.caddy.invalid: ${err}`);
+        }
+      }
+      document.getElementById('caddyView').textContent = caddySnippets.join('\n\n');
+    }
+
+    // Actions
+    function dispatchRegister(hostname, port, hasSyntaxError = false) {
+      core.submitEvent({ type: "REGISTER_ROUTE", hostname, port, hasSyntaxError });
+      updateUI();
+    }
+
+    function dispatchUnregister(hostname) {
+      core.submitEvent({ type: "UNREGISTER_ROUTE", hostname });
+      updateUI();
+    }
+
+    function dispatchAddressChange(newIp) {
+      core.submitEvent({ type: "ADDRESS_CHANGED", newIp });
+      updateUI();
+    }
+
+    function dispatchBurst(count) {
+      log(`[Client] Submitting burst of ${count} route registrations...`, "log-info");
+      for (let i = 1; i <= count; i++) {
+        setTimeout(() => {
+          core.submitEvent({
+            type: "REGISTER_ROUTE",
+            hostname: `burst-${i}.myapp.test`,
+            port: 5000 + i
+          });
+          updateUI();
+        }, i * 10);
+      }
+    }
+
+    function dispatchFailingApply() {
+      core.simulateApplyFail = true;
+      dispatchRegister("fail-test.myapp.test", 9999);
+    }
+
+    function resetState() {
+      core.reset();
+      document.querySelectorAll('.step-node').forEach(el => el.classList.remove('active', 'passed', 'failed'));
+      setPipelineStatus("Idle (Revision 1)", "badge-idle");
+      setCoalesceIndicator("Idle");
+      log("--- State reset to initial ---", "log-info");
+      updateUI();
+    }
+
+    function switchTab(tab) {
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-scenarios').style.display = tab === 'scenarios' ? 'block' : 'none';
+      document.getElementById('tab-freeplay').style.display = tab === 'freeplay' ? 'block' : 'none';
+      event.target.classList.add('active');
+    }
+
+    // Scenarios Setup
+    const scenarios = [
+      {
+        id: 1,
+        title: "Scenario 1: Route Registration & Coalescing Burst",
+        desc: "A script launches 3 subdomains in rapid succession (under 50ms). Notice how the core loop enqueues events individually, waits for the 200ms coalesce quiet window, and triggers exactly ONE Caddy reload pipeline pass instead of three reloads.",
+        steps: [
+          { label: "Step 1: Fire burst of 3 routes", action: () => dispatchBurst(3) },
+          { label: "Step 2: Observe Coalesced Commit", action: () => log("[Scenario 1] Watch the 7-step pipeline commit all 3 routes in Rev 4", "log-success") }
+        ]
+      },
+      {
+        id: 2,
+        title: "Scenario 2: Address Change Detection",
+        desc: "Netlink detects an interface IP renewal (192.168.1.100 &rarr; 192.168.1.222). The core updates advertised_ip, and the reconciler regenerates the dnsmasq drop-in while leaving Caddy configuration untouched (since Caddy upstreams dial loopback).",
+        steps: [
+          { label: "Step 1: Kernel Netlink Address Change Event", action: () => dispatchAddressChange("192.168.1.222") },
+          { label: "Step 2: Verify DNS wildcard update", action: () => log("[Scenario 2] dnsmasq drop-in updated with new IP; Caddy untouched", "log-success") }
+        ]
+      },
+      {
+        id: 3,
+        title: "Scenario 3: Route Quarantine on Bad Syntax",
+        desc: "A caller submits a route with invalid Caddy directive parameters. During the 'Validate' phase, the pre-flight check catches the error and isolates the offending snippet into the quarantine directory. All existing valid routes remain untouched and 100% operational.",
+        steps: [
+          { label: "Step 1: Register malformed route", action: () => dispatchRegister("bad-syntax.myapp.test", 7777, true) },
+          { label: "Step 2: Check quarantine isolation", action: () => log("[Scenario 3] Notice bad-syntax.myapp.test is quarantined, live sites intact", "log-warn") }
+        ]
+      },
+      {
+        id: 4,
+        title: "Scenario 4: Caddy Apply Failure & Rollback",
+        desc: "Simulates an unexpected Caddy daemon crash or admin socket rejection during the Apply phase. The reconciler catches the error, rolls back the directory symlink to the previous known-good generation, restores Caddy, and marks the route as failed.",
+        steps: [
+          { label: "Step 1: Register route with failing apply", action: () => dispatchFailingApply() },
+          { label: "Step 2: Observe Atomic Rollback", action: () => log("[Scenario 4] Rollback successfully restored previous known-good revision", "log-error") }
+        ]
+      }
+    ];
+
+    function loadScenario(id) {
+      resetState();
+      const s = scenarios.find(item => item.id === id);
+      document.getElementById('scenarioBox').innerHTML = `<strong>${s.title}</strong><p style="margin-top:0.4rem;">${s.desc}</p>`;
+      
+      const stepsContainer = document.getElementById('scenarioSteps');
+      stepsContainer.innerHTML = '';
+      s.steps.forEach((st, idx) => {
+        const item = document.createElement('div');
+        item.className = 'step-item';
+        item.innerHTML = `
+          <button class="btn-primary" onclick="this.disabled=true; (${st.action.toString()})()">${st.label}</button>
+          <span style="font-size:0.85rem; color:var(--text-muted);">${st.desc || ''}</span>
+        `;
+        stepsContainer.appendChild(item);
+      });
+    }
+
+    // Init
+    resetState();
+    loadScenario(1);
+  </script>
+</body>
+</html>
