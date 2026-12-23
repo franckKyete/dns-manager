@@ -498,6 +498,7 @@ dependencies = [
  "clap_complete",
  "dns-manager-core",
  "futures",
+ "hickory-resolver",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -512,6 +513,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]

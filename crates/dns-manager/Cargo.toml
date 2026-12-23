@@ -9,6 +9,15 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The suite in tests/integration, which needs root, dnsmasq, and network namespaces.
+integration = []
+
+[[test]]
+name = "integration"
+path = "tests/integration/main.rs"
+required-features = ["integration"]
+
 [dependencies]
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
@@ -30,6 +39,9 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+hickory-resolver = "0.26.4"
 predicates = "3.1.4"
+rustix = { version = "1.1.7", features = ["thread"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["test-util"] }
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }

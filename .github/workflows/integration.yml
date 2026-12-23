@@ -1,0 +1,27 @@
+name: Integration
+
+# Needs root and takes over port 53 of network namespaces, so it only runs on request.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install what the suite runs
+        run: sudo apt-get update && sudo apt-get install -y dnsmasq-base dbus-daemon iproute2 polkitd util-linux
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the suite as root, built as the ordinary user
+        run: >-
+          cargo test -p dns-manager --features integration --test integration --locked
+          --config 'target."cfg(all())".runner="sudo"'
