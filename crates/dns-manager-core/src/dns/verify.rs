@@ -4,6 +4,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use futures::stream::{self, StreamExt};
 use hickory_resolver::proto::op::{Message, Query, ResponseCode};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, RecordType};
 use tokio::net::UdpSocket;
@@ -17,6 +18,8 @@ use crate::service::units;
 /// A healthy dnsmasq on this machine answers for its own Zones within a millisecond.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// Few enough not to overrun the socket of a busy dnsmasq.
+const CONCURRENT_ZONES: usize = 16;
 /// More than any answer to these queries needs.
 const MAX_ANSWER: usize = 4096;
 
@@ -53,14 +56,43 @@ impl Verifier {
             return self.is_answering(deadline).await;
         }
         for (zone, address) in &served.zones {
-            let name = probe_name(zone);
-            let expected = Expected::Address(*address, served.ttl);
-            self.check(zone, &name, RecordType::A, &expected, deadline)
-                .await?;
-            self.check(zone, &name, RecordType::AAAA, &Expected::Nothing, deadline)
+            self.verify_zone(zone, *address, served.ttl, deadline)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Checks one name in each of `zones` for itself, so that one bad Zone does not hide the others.
+    ///
+    /// The results are in the order of `zones`, and `timeout` covers all of them together. `ttl` is
+    /// the configured `dns.record_ttl`.
+    pub async fn verify_each(
+        &self,
+        zones: &[Hostname],
+        address: Ipv4Addr,
+        ttl: u32,
+    ) -> Vec<Result<()>> {
+        let deadline = Instant::now() + self.timeout;
+        stream::iter(zones)
+            .map(|zone| self.verify_zone(zone, address, ttl, deadline))
+            .buffered(CONCURRENT_ZONES)
+            .collect()
+            .await
+    }
+
+    async fn verify_zone(
+        &self,
+        zone: &Hostname,
+        address: Ipv4Addr,
+        ttl: u32,
+        deadline: Instant,
+    ) -> Result<()> {
+        let name = probe_name(zone);
+        let expected = Expected::Address(address, ttl);
+        self.check(zone, &name, RecordType::A, &expected, deadline)
+            .await?;
+        self.check(zone, &name, RecordType::AAAA, &Expected::Nothing, deadline)
+            .await
     }
 
     async fn is_answering(&self, deadline: Instant) -> Result<()> {
@@ -83,17 +115,19 @@ impl Verifier {
         deadline: Instant,
     ) -> Result<()> {
         let query = Query::query(name.clone(), record_type);
-        let answer = self.ask(&query, deadline).await.map_err(|cause| {
-            self.no_answer(&format!("zone {zone} ({record_type} of {name})"), &cause)
-        })?;
+        // The random name would make every report of the same problem a different one.
+        let subject = format!("zone {zone} ({record_type})");
+        let answer = self
+            .ask(&query, deadline)
+            .await
+            .map_err(|cause| self.no_answer(&subject, &cause))?;
         if expected.matches(&answer) {
             return Ok(());
         }
         Err(DaemonError::new(
             ErrorCode::ApplyFailed,
             format!(
-                "dnsmasq gives a wrong answer for zone {zone} ({record_type} of {name}): expected \
-                 {expected}, got {}",
+                "dnsmasq gives a wrong answer for {subject}: expected {expected}, got {}",
                 describe(&answer)
             ),
         )
@@ -478,6 +512,34 @@ mod tests {
             assert!(elapsed <= TIMEOUT, "{elapsed:?}");
             assert!(elapsed > TIMEOUT - ATTEMPT_TIMEOUT, "{elapsed:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_bad_zone_neither_hides_nor_delays_the_others() {
+        let bad = |query: &Query| {
+            let name = query.name.to_string();
+            match name.split_once('.').unwrap().1 {
+                "refused.test." => (ResponseCode::Refused, Vec::new()),
+                _ => good(query),
+            }
+        };
+        let (server, _) = serve(0, bad).await;
+        let zones = ["a.test", "refused.test", "z.test"].map(|zone| zone.parse().unwrap());
+        let verifier = Verifier::with_server(server, TIMEOUT);
+        let results = verifier.verify_each(&zones, ADDRESS, 30).await;
+        assert!(results[0].is_ok() && results[2].is_ok(), "{results:?}");
+        let error = results[1].as_ref().unwrap_err();
+        assert!(error.message.contains("got Refused"), "{error}");
+
+        let (silent, _) = serve(usize::MAX, good).await;
+        let zones: Vec<_> = (0..40)
+            .map(|n| format!("z{n}.test").parse().unwrap())
+            .collect();
+        let started = Instant::now();
+        let verifier = Verifier::with_server(silent, TIMEOUT);
+        let results = verifier.verify_each(&zones, ADDRESS, 30).await;
+        assert!(results.iter().all(Result::is_err));
+        assert!(started.elapsed() <= TIMEOUT + ATTEMPT_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

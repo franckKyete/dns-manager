@@ -76,6 +76,11 @@ impl ConfigFile {
         Some(Self { path, contents })
     }
 
+    /// Whether it makes dnsmasq read the live drop-in.
+    pub fn includes_managed_dir(&self) -> bool {
+        lines(&self.contents).any(includes_managed_dir)
+    }
+
     /// The effective lines, with their number counted from 1.
     pub fn lines(&self) -> impl Iterator<Item = (usize, &[u8])> {
         lines(&self.contents)

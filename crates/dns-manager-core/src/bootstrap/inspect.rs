@@ -18,8 +18,6 @@ use crate::paths::Paths;
 use crate::service::traits::UnitState;
 use crate::service::units;
 
-const RESOLVED: &str = "systemd-resolved.service";
-
 #[derive(Debug)]
 pub struct Inspection {
     pub packages: Vec<Package>,
@@ -135,17 +133,15 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
 
     let files = config_files(&host.paths);
     if config.dns.upstreams == Upstreams::Inherit
-        && let Some((file, line)) = find_option(&files, "no-resolv").next()
+        && let Some(problem) = no_resolv(&files)
     {
         warnings.push(format!(
-            "{}:{line} sets `no-resolv`, so dnsmasq ignores the inherited upstreams; remove it or \
-             list the servers in `dns.upstreams`",
-            file.display()
+            "{problem}; remove it or list the servers in `dns.upstreams`"
         ));
     }
 
     let mut unit_states = Vec::new();
-    for unit in [units::DNSMASQ, units::CADDY, RESOLVED] {
+    for unit in [units::DNSMASQ, units::CADDY, units::RESOLVED] {
         unit_states.push((unit, host.units.unit_state(unit).await));
     }
     let port_53 = port_owner::holders(&host.paths.host("/proc"), 53).unwrap_or_else(|error| {
@@ -177,6 +173,42 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         warnings,
         dnsmasq_conf,
     })
+}
+
+/// How the administrator's dnsmasq configuration gets along with the drop-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsmasqSettings {
+    /// Whether dnsmasq reads the Managed Directory.
+    pub included: bool,
+    /// Settings that make dnsmasq reject the drop-in.
+    pub conflicts: Vec<Conflict>,
+    /// Says where `no-resolv` is set, which makes dnsmasq ignore inherited upstreams.
+    pub no_resolv: Option<String>,
+}
+
+/// Reads `/etc/dnsmasq.conf` and what it includes. Fails only if the main file cannot be read.
+pub fn dnsmasq_settings(paths: &Paths) -> Result<DnsmasqSettings> {
+    match fs::File::open(paths.host(Target::DnsmasqConf.as_str())) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            let operation = format!("cannot read {}", Target::DnsmasqConf);
+            return Err(DaemonError::io(operation, &error));
+        }
+        _ => {}
+    }
+    let files = config_files(paths);
+    Ok(DnsmasqSettings {
+        included: files.iter().any(ConfigFile::includes_managed_dir),
+        conflicts: find_conflicts(&files),
+        no_resolv: no_resolv(&files),
+    })
+}
+
+fn no_resolv(files: &[ConfigFile]) -> Option<String> {
+    let (file, line) = find_option(files, "no-resolv").next()?;
+    Some(format!(
+        "{}:{line} sets `no-resolv`, so dnsmasq ignores the inherited upstreams",
+        file.display()
+    ))
 }
 
 /// The daemon's configuration, or the defaults with a warning if there is none that is valid.
