@@ -289,12 +289,13 @@ impl FakeSystemd {
         self.shared.lock().unwrap().calls.clone()
     }
 
-    fn last_connection(&self) -> Connection {
+    /// The connection opened first.
+    fn first_connection(&self) -> Connection {
         self.shared
             .lock()
             .unwrap()
             .connections
-            .last()
+            .first()
             .unwrap()
             .clone()
     }
@@ -496,8 +497,12 @@ async fn refusals_explain_what_to_do() {
     }
 
     let systemd = FakeSystemd::new(Script::Refuses("org.freedesktop.DBus.Error.AccessDenied"));
-    let error = systemd.units.stop(DNSMASQ).await.unwrap_err();
-    assert_eq!(error.hint.unwrap(), "run this as root");
+    for error in [
+        systemd.units.start(DNSMASQ).await.unwrap_err(),
+        systemd.units.stop(DNSMASQ).await.unwrap_err(),
+    ] {
+        assert_eq!(error.hint.unwrap(), "run this as root");
+    }
 }
 
 #[tokio::test]
@@ -543,9 +548,10 @@ async fn a_missing_unit_is_a_state() {
 async fn watch_reports_each_new_state_once_and_ends_with_the_connection() {
     let systemd = FakeSystemd::new(Script::default());
     let mut changes = systemd.units.watch().await.unwrap();
-    let connection = systemd.last_connection();
+    let connection = systemd.first_connection();
 
     for (path, active) in [
+        (DNSMASQ_PATH, "active"),
         (DNSMASQ_PATH, "deactivating"),
         (DNSMASQ_PATH, "deactivating"),
         (CADDY_PATH, "active"),

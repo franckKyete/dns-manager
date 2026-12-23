@@ -50,17 +50,18 @@ async fn scripted_failures_apply_once_per_action_and_unit() {
         DNSMASQ,
         timed_out(UnitAction::Restart, DNSMASQ),
     );
-    units.fail_next_query(DNSMASQ, timed_out(UnitAction::Restart, DNSMASQ));
 
     units.restart(CADDY).await.unwrap();
     units.reload(DNSMASQ).await.unwrap();
     let failed = units.restart(DNSMASQ).await.unwrap_err();
     assert_eq!(failed.code, ErrorCode::ApplyFailed);
-    assert!(failed.hint.is_some());
+    assert!(failed.hint.unwrap().contains("5 times in 10 seconds"));
+    assert_eq!(units.unit_state(DNSMASQ).await.unwrap().active, "failed");
     let late = units.restart(DNSMASQ).await.unwrap_err();
     assert_eq!(late.code, ErrorCode::Timeout);
     units.restart(DNSMASQ).await.unwrap();
 
+    units.fail_next_query(DNSMASQ, timed_out(UnitAction::Restart, DNSMASQ));
     units.unit_state(DNSMASQ).await.unwrap_err();
     units.unit_state(DNSMASQ).await.unwrap();
 }

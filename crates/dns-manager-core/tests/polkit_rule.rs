@@ -45,7 +45,7 @@ ids.forEach(function(id) { users.forEach(function(user) {
 }); });
 var expected = [];
 ["dnsmasq.service", "caddy.service"].forEach(function(unit) {
-    ["start", "reload", "restart", "reload-or-restart"].forEach(function(verb) {
+    ["reload", "restart", "reload-or-restart"].forEach(function(verb) {
         expected.push([manage, "dns-manager", unit, verb].join(" "));
     });
 });

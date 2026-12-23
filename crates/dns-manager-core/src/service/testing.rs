@@ -50,8 +50,10 @@ impl FakeUnits {
         self.lock().set(unit, state);
     }
 
-    /// Makes the next `action` on `unit` fail and leave the unit as it is. Failures of the same
-    /// action queue up.
+    /// Makes the next `action` on `unit` fail. Failures of the same action queue up.
+    ///
+    /// As with systemd, a start or restart that fails with `apply-failed` leaves the unit `failed`.
+    /// Any other failure leaves it as it is.
     pub fn fail_next(&self, action: UnitAction, unit: &str, error: DaemonError) {
         self.lock().failures.push((action, unit.to_owned(), error));
     }
@@ -78,7 +80,19 @@ impl FakeUnits {
             .iter()
             .position(|(a, u, _)| *a == action && u == unit)
         {
-            return Err(inner.failures.remove(index).2);
+            let error = inner.failures.remove(index).2;
+            let starts = matches!(
+                action,
+                UnitAction::Start | UnitAction::Restart | UnitAction::ReloadOrRestart
+            );
+            if starts
+                && error.code == ErrorCode::ApplyFailed
+                && let Some(mut state) = inner.units.get(unit).cloned()
+            {
+                "failed".clone_into(&mut state.active);
+                inner.set(unit, state);
+            }
+            return Err(error);
         }
         let Some(mut state) = inner.units.get(unit).cloned() else {
             return Err(DaemonError::new(

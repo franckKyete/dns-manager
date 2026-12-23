@@ -16,16 +16,19 @@ use crate::error::{DaemonError, ErrorCode, Result};
 pub trait UnitController: Send + Sync {
     /// A unit that is not installed is a state, not an error.
     async fn unit_state(&self, unit: &str) -> Result<UnitState>;
-    async fn start(&self, unit: &str) -> Result<()>;
     async fn reload(&self, unit: &str) -> Result<()>;
+    /// Also starts a stopped unit.
     async fn restart(&self, unit: &str) -> Result<()>;
+    /// Also starts a stopped unit.
     async fn reload_or_restart(&self, unit: &str) -> Result<()>;
 
-    /// Changes of the managed units from now on. The stream ends when the connection to systemd is
+    /// Changes of the managed units from now on; read the current state separately. The stream ends when the connection to systemd is
     /// lost; call this again to resume.
     async fn watch(&self) -> Result<BoxStream<'static, UnitStateChange>>;
 
-    /// Needs root: the polkit rule does not grant it to the daemon.
+    /// Needs root: the polkit rule does not grant it to the daemon, which restarts instead.
+    async fn start(&self, unit: &str) -> Result<()>;
+    /// Needs root.
     async fn stop(&self, unit: &str) -> Result<()>;
     /// Makes the unit start at boot, without starting it now. Needs root.
     async fn enable(&self, unit: &str) -> Result<()>;
@@ -88,13 +91,18 @@ impl UnitAction {
             }
             other => format!("systemd reported `{other}`"),
         };
+        let mut hint = format!("see `systemctl status {unit}` and `journalctl -u {unit}`");
+        if result == "failed" {
+            hint.push_str(
+                "; by default systemd also refuses a unit that starts more than 5 times in 10 \
+                 seconds, so wait before you retry",
+            );
+        }
         DaemonError::new(
             ErrorCode::ApplyFailed,
             format!("cannot {self} {unit}: {reason}"),
         )
-        .with_hint(format!(
-            "see `systemctl status {unit}` and `journalctl -u {unit}`"
-        ))
+        .with_hint(hint)
     }
 }
 

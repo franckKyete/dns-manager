@@ -208,13 +208,15 @@ impl SystemdUnits {
 
     async fn open_watch(&self) -> zbus::Result<BoxStream<'static, UnitStateChange>> {
         let manager = self.connect().await?;
+        manager.subscribe().await?;
         let mut changes = Vec::new();
         for unit in units::MANAGED {
             let signals = unit_properties(&manager, unit)
                 .await?
                 .receive_properties_changed_with_args(&[(0, UNIT_INTERFACE.as_str())])
                 .await?;
-            let mut last = None;
+            // Read after listening, so that no change is missed. The first signal may only repeat it.
+            let mut last = Some(self.query_state(unit).await?.active);
             changes.push(
                 signals
                     .filter_map(move |signal| {
@@ -235,7 +237,6 @@ impl SystemdUnits {
                     .boxed(),
             );
         }
-        manager.subscribe().await?;
         Ok(stream::select_all(changes).boxed())
     }
 }
@@ -274,9 +275,9 @@ fn bus_error(action: Option<UnitAction>, unit: &str, error: &zbus::Error) -> Dae
     let hint = match name.as_str() {
         "org.freedesktop.DBus.Error.AccessDenied"
         | "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired" => match action {
-            Some(UnitAction::Stop | UnitAction::Enable | UnitAction::Disable) => {
-                "run this as root".to_owned()
-            }
+            Some(
+                UnitAction::Start | UnitAction::Stop | UnitAction::Enable | UnitAction::Disable,
+            ) => "run this as root".to_owned(),
             _ => "polkit refused: check that `50-dns-manager.rules` is in \
                   `/usr/share/polkit-1/rules.d`, that `polkit.service` runs, and that the daemon \
                   runs as user `dns-manager`"

@@ -397,7 +397,8 @@ pub trait UnitController {
 - Race-free job tracking: open the `JobRemoved` stream **before** issuing the call, then filter on the returned job object path with `apply_timeout`.
 - Units exercised in M1: `dnsmasq.service`. `caddy.service` is only queried for state in M1; `reload_or_restart` is used from M2.
 - Errors map to ADR-0005 codes: `apply-failed`, `timeout`, `daemon-unreachable`.
-- `packaging/50-dns-manager.rules` is ES5-only, returns a single-shot `polkit.Result.YES`, is restricted to the two units (M3 adds `reload` of `systemd-resolved.service`, ADR-0009), and never returns `NO` (so `wheel`/root still fall through to their own policy).
+- `packaging/50-dns-manager.rules` is ES5-only, returns a single-shot `polkit.Result.YES`, is restricted to `reload`, `restart`, and `reload-or-restart` of the two units (M3 adds `reload` of `systemd-resolved.service`, ADR-0009), and never returns `NO` (so `wheel`/root still fall through to their own policy).
+- The rule leaves out `start`: since systemd 257, `StartTransientUnit` asks for that verb with a unit name the caller picks, so while a unit is not installed the daemon could define it and run commands as root. `restart` also starts a stopped unit. `start` is for bootstrap, which runs as root.
 - `watch()` backs the audit's unit-state check in M1; the event-driven re-verify loop lands in M3.
 
 ---
@@ -557,12 +558,16 @@ Group=dns-manager
 ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
 Restart=on-failure
 RestartSec=3s
+# Retrying cannot fix an invalid configuration (2) or a second instance (3)
+RestartPreventExitStatus=2 3
 TimeoutStopSec=30s
 KillSignal=SIGTERM
 StateDirectory=dns-manager
 StateDirectoryMode=0751
 RuntimeDirectory=dns-manager
 RuntimeDirectoryMode=0750
+# Removing the directory would unlink the lock file that keeps a second instance out
+RuntimeDirectoryPreserve=yes
 UMask=0077
 
 NoNewPrivileges=yes

@@ -10,12 +10,16 @@ Group=dns-manager
 ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
 Restart=on-failure
 RestartSec=3s
+# Retrying cannot fix an invalid configuration (2) or a second instance (3)
+RestartPreventExitStatus=2 3
 TimeoutStopSec=30s
 KillSignal=SIGTERM
 StateDirectory=dns-manager
 StateDirectoryMode=0751
 RuntimeDirectory=dns-manager
 RuntimeDirectoryMode=0750
+# Removing the directory would unlink the lock file that keeps a second instance out
+RuntimeDirectoryPreserve=yes
 UMask=0077
 
 NoNewPrivileges=yes
