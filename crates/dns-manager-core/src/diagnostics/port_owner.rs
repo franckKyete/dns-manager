@@ -121,7 +121,7 @@ fn parse_address(text: &str) -> Option<SocketAddr> {
         8 => IpAddr::from(Ipv4Addr::from(word(0)?)),
         32 => {
             let mut bytes = [0; 16];
-            for (index, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+            for (index, chunk) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 chunk.copy_from_slice(&word(index)?);
             }
             IpAddr::from(Ipv6Addr::from(bytes))
