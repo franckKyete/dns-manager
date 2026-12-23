@@ -60,6 +60,21 @@ impl Fixture {
         read_json(&self.path(name))
     }
 
+    fn backup_revisions(&self) -> [u64; 5] {
+        [1, 2, 3, 4, 5].map(|generation| {
+            self.json(&format!("state.json.bak.{generation}"))["revision"]
+                .as_u64()
+                .unwrap()
+        })
+    }
+
+    /// Puts a directory where the store creates its temporary file.
+    fn block_writes(&self) -> PathBuf {
+        let path = self.path(&format!("state.json.tmp.{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
     /// Every file with its content, to prove that nothing was touched.
     fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
         let mut files: Vec<_> = fs::read_dir(self.dir.path())
@@ -136,10 +151,10 @@ fn a_damaged_live_file_is_quarantined_and_the_newest_backup_restored() {
             recovery.restored_from,
             Some(fixture.path("state.json.bak.1"))
         );
-        assert_eq!(recovery.damaged.len(), 1);
-        assert_eq!(recovery.damaged[0].path, fixture.path("state.json"));
+        assert_eq!(recovery.rejected.len(), 1);
+        assert_eq!(recovery.rejected[0].path, fixture.path("state.json"));
 
-        let quarantined = recovery.quarantined.unwrap();
+        let quarantined = recovery.rejected[0].quarantined.clone().unwrap();
         let name = quarantined.file_name().unwrap().to_str().unwrap();
         let timestamp = name.strip_prefix("state.json.corrupt.").unwrap();
         assert!(timestamp.parse::<u64>().is_ok(), "{name}");
@@ -153,18 +168,18 @@ fn a_damaged_live_file_is_quarantined_and_the_newest_backup_restored() {
 }
 
 #[test]
-fn damaged_backups_are_skipped_in_order() {
+fn damaged_backups_are_skipped_in_order_and_never_displace_good_ones() {
     let fixture = Fixture::with_revisions(5);
     for name in ["state.json", "state.json.bak.1", "state.json.bak.2"] {
         fixture.write(name, "garbage");
     }
-    let (loaded, recovery) = fixture.recover();
+    let (mut loaded, recovery) = fixture.recover();
     assert_eq!(loaded.state.revision, 2);
     assert_eq!(
         recovery.restored_from,
         Some(fixture.path("state.json.bak.3"))
     );
-    let damaged: Vec<_> = recovery.damaged.iter().map(|file| &file.path).collect();
+    let damaged: Vec<_> = recovery.rejected.iter().map(|file| &file.path).collect();
     assert_eq!(
         damaged,
         [
@@ -173,6 +188,105 @@ fn damaged_backups_are_skipped_in_order() {
             &fixture.path("state.json.bak.2")
         ]
     );
+    for file in &recovery.rejected {
+        let quarantined = file.quarantined.as_ref().unwrap();
+        assert_eq!(fs::read_to_string(quarantined).unwrap(), "garbage");
+    }
+
+    // Revisions 2, 1, and 0 were still good, and none of them is lost.
+    for revision in [6, 7] {
+        loaded.state.revision = revision;
+        fixture.store.save(&mut loaded.state).unwrap();
+    }
+    assert_eq!(fixture.backup_revisions(), [6, 2, 2, 1, 0]);
+}
+
+#[test]
+fn files_damaged_while_running_are_quarantined_by_the_next_save() {
+    let fixture = Fixture::with_revisions(5);
+    let mut state = fixture.load().state;
+    fixture.write("state.json", "garbage");
+    fixture.write("state.json.bak.2", "garbage");
+    for revision in [6, 7] {
+        state.revision = revision;
+        fixture.store.save(&mut state).unwrap();
+    }
+    assert_eq!(fixture.json("state.json")["revision"], 7);
+    assert_eq!(fixture.backup_revisions(), [6, 4, 2, 1, 0]);
+    let quarantined = fixture
+        .files()
+        .into_iter()
+        .filter(|(path, content)| {
+            path.to_str().unwrap().contains(".corrupt.") && content == b"garbage"
+        })
+        .count();
+    assert_eq!(quarantined, 2);
+}
+
+#[test]
+fn a_repair_that_cannot_be_written_still_yields_the_state() {
+    let fixture = Fixture::with_revisions(3);
+    let node = fixture.load().state.node;
+    fixture.write("state.json", "garbage");
+    let blocker = fixture.block_writes();
+
+    let (mut loaded, recovery) = fixture.recover();
+    assert_eq!(loaded.state.revision, 2);
+    assert_eq!(loaded.state.node, node);
+    assert!(matches!(loaded.not_persisted, Some(StateError::Io { .. })));
+    assert_eq!(recovery.rejected[0].quarantined, None);
+    assert_eq!(fs::read(fixture.path("state.json")).unwrap(), b"garbage");
+
+    // Once writing works again, the damaged file must not become a backup.
+    fs::remove_dir(blocker).unwrap();
+    loaded.state.revision = 4;
+    fixture.store.save(&mut loaded.state).unwrap();
+    assert_eq!(fixture.load().state, loaded.state);
+    assert_eq!(fixture.json("state.json.bak.1")["revision"], 2);
+}
+
+#[test]
+fn a_new_state_that_cannot_be_written_is_usable_and_reported() {
+    let fixture = Fixture::new();
+    let blocker = fixture.block_writes();
+    let mut loaded = fixture.load();
+    assert_eq!(loaded.origin, Origin::Created);
+    assert!(loaded.not_persisted.is_some());
+
+    fs::remove_dir(blocker).unwrap();
+    fixture.store.save(&mut loaded.state).unwrap();
+    assert_eq!(fixture.load().state, loaded.state);
+}
+
+#[test]
+fn an_unreadable_backup_is_skipped_but_kept() {
+    let fixture = Fixture::with_revisions(3);
+    fixture.write("state.json", "garbage");
+    fs::remove_file(fixture.path("state.json.bak.1")).unwrap();
+    fs::create_dir(fixture.path("state.json.bak.1")).unwrap();
+
+    let (loaded, recovery) = fixture.recover();
+    assert_eq!(loaded.state.revision, 1);
+    assert_eq!(
+        recovery.restored_from,
+        Some(fixture.path("state.json.bak.2"))
+    );
+    assert_eq!(recovery.rejected[1].path, fixture.path("state.json.bak.1"));
+    assert_eq!(recovery.rejected[1].quarantined, None);
+    assert!(fixture.path("state.json.bak.1").is_dir());
+}
+
+#[test]
+fn an_unreadable_backup_prevents_a_new_identity() {
+    let fixture = Fixture::new();
+    fixture.write("state.json", "garbage");
+    fs::create_dir(fixture.path("state.json.bak.2")).unwrap();
+    let error = fixture.store.load("workstation").unwrap_err();
+    assert!(
+        matches!(&error, StateError::Io { path, .. } if *path == fixture.path("state.json.bak.2")),
+        "{error}"
+    );
+    assert_eq!(fs::read(fixture.path("state.json")).unwrap(), b"garbage");
 }
 
 #[test]
@@ -183,8 +297,7 @@ fn a_missing_live_file_is_restored_from_the_backups() {
     let (loaded, recovery) = fixture.recover();
     assert_eq!(loaded.state.revision, 2);
     assert_eq!(loaded.state.node, node);
-    assert_eq!(recovery.quarantined, None);
-    assert_eq!(recovery.damaged, []);
+    assert_eq!(recovery.rejected, []);
 }
 
 #[test]
@@ -198,7 +311,12 @@ fn losing_every_copy_starts_empty_and_says_that_the_identity_changed() {
     assert_eq!(loaded.state.revision, 0);
     assert_ne!(loaded.state.node.id, node.id);
     assert_eq!(recovery.restored_from, None);
-    assert!(recovery.quarantined.is_some());
+    assert!(
+        recovery
+            .rejected
+            .iter()
+            .all(|file| file.quarantined.is_some())
+    );
     assert!(recovery.to_string().contains("new node id"), "{recovery}");
     assert_eq!(fixture.load().state, loaded.state);
 }
@@ -272,6 +390,11 @@ fn a_failed_save_keeps_the_stored_state() {
     state.revision = 2;
     assert!(fixture.store.save(&mut state).is_err());
     assert_eq!(fixture.json("state.json"), before);
+    assert!(
+        !fixture
+            .path(&format!("state.json.tmp.{}", std::process::id()))
+            .exists()
+    );
 }
 
 #[test]

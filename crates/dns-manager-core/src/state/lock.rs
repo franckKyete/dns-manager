@@ -14,6 +14,11 @@ use crate::error::{DaemonError, ErrorCode, Result};
 /// The lock belongs to the open file, not to its path, so the kernel releases it even if the
 /// process is killed, and the file is left in place on purpose. The descriptor is closed on
 /// `exec`, so child processes do not keep the lock.
+///
+/// If the file or its directory is removed while the lock is held, another process can create and
+/// lock a new file. The systemd unit must therefore keep the runtime directory when a second
+/// instance fails to start (`RuntimeDirectoryPreserve=yes`), and must not restart the daemon after
+/// exit status 3 (`RestartPreventExitStatus=3`).
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: File,
