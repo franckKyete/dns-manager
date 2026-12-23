@@ -1,6 +1,8 @@
 [Unit]
 Description=dns-manager daemon
-After=network.target dnsmasq.service caddy.service
+After=network.target
+# No After= for these: when both units change at once, systemd would hold back the restart of dnsmasq
+# until the daemon has stopped, while the daemon waits for that restart
 Wants=dnsmasq.service caddy.service
 
 [Service]
@@ -8,6 +10,8 @@ Type=notify
 User=dns-manager
 Group=dns-manager
 ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
+# An invalid file does not fail this: `dns-manager reload` reports it
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 # Retrying cannot fix an invalid configuration (2) or a second instance (3)

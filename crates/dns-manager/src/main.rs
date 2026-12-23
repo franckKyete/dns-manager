@@ -1,5 +1,6 @@
 //! `dns-manager`: the daemon and its command line.
 
+mod api;
 mod cli;
 mod daemon;
 

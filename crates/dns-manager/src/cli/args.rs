@@ -8,6 +8,13 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "dns-manager", version, arg_required_else_help = true)]
 pub struct Cli {
+    /// Uses the file layout below this directory instead of `/`, for development and tests.
+    ///
+    /// A flag, not an environment variable: sudo checks and logs the arguments, while a variable
+    /// could redirect a privileged command unnoticed. The commands that run as root to change the
+    /// host refuse it.
+    #[arg(long, global = true, hide = true, value_name = "DIR")]
+    pub root: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -19,7 +26,7 @@ pub enum Command {
     /// Check the host and the daemon, with a hint for each problem
     Doctor(OutputArgs),
     /// Ask the daemon to re-read its configuration
-    Reload,
+    Reload(OutputArgs),
     /// Print the version
     Version(OutputArgs),
     /// Print a shell completion script
@@ -59,11 +66,7 @@ pub struct ChangeArgs {
 
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Configuration file
-    #[arg(
-        long,
-        value_name = "PATH",
-        default_value = "/etc/dns-manager/config.toml"
-    )]
-    pub config: PathBuf,
+    /// Configuration file [default: /etc/dns-manager/config.toml]
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
 }
