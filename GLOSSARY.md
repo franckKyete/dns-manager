@@ -17,7 +17,7 @@ The destination of a route: scheme, host, and port.
 _Avoid_: Target, backend, endpoint
 
 **Owner**:
-The caller identity that registered a route (uid, label, and optional bindings).
+The caller identity that registered a route: its uid together with its label.
 _Avoid_: Creator, author, user
 
 **Binding**:
