@@ -2,8 +2,17 @@
 
 use std::process::ExitCode;
 
-use crate::cli::{args::DaemonArgs, output};
+use dns_manager_core::paths::Paths;
 
-pub fn run(_args: &DaemonArgs) -> ExitCode {
-    output::not_implemented("daemon")
+use crate::cli::{args::DaemonArgs, output};
+use crate::daemon::runtime;
+
+pub fn run(args: DaemonArgs, mut paths: Paths) -> ExitCode {
+    if let Some(config) = args.config {
+        paths.config_file = config;
+    }
+    match runtime::run(paths) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => output::failure(&error),
+    }
 }

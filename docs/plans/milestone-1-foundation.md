@@ -185,7 +185,7 @@ State-dir mode is deliberately `0751`: traversal without listing, so the Caddy u
 4. `rename(tmp, state.json)`.
 5. `fsync()` the state directory.
 
-Load path: parse failure → move live file to `state.json.corrupt.<unix-ts>`, log a critical event, try `.bak.1 … .bak.5` in order, else start empty. A load failure is never fatal; the daemon still binds the socket and reports degraded.
+Load path: parse failure → move live file to `state.json.corrupt.<unix-ts>`, log a critical event, try `.bak.1 … .bak.5` in order, else start empty. Damaged files are never fatal: the daemon still binds the socket and reports degraded. If the files cannot be read at all, for example because the volume is not mounted, the daemon saves nothing and exits, and systemd starts it again until they are there: without the state it does not know which node it is. dnsmasq keeps serving the last applied configuration meanwhile.
 
 Migrations: `const MIGRATIONS: &[Migration]` keyed by `from_version`; a backup is forced before any migration; an unknown newer version refuses to start rather than guess.
 
@@ -418,7 +418,12 @@ pub trait UnitController {
 - Path `/run/dns-manager/control.sock`, mode `0660`, owner `dns-manager:dns-manager`, created via `RuntimeDirectory`.
 - `axum` on `tokio::net::UnixListener`; HTTP/1.1; `/v1` prefix.
 - Identity from `SO_PEERCRED` on accept; `Admin` = `uid == 0` or member of `admin_group`; `Standard` = member of `socket_group`.
-- Request size limit (64 KiB) from the start; per-uid rate limiting is M4.
+- `Standard` is checked for every request, by the groups of the caller's user and the group its process runs with. A failed lookup counts as "not a member". The daemon's own user gets no special treatment.
+- The daemon gives the socket and `/run/dns-manager` to `socket_group`, so its user has to be a member of a group other than its own. If that fails, only root can use the socket, and the log says why.
+- Members of `admin_group` who are not in `socket_group` cannot open the socket (mode `0660`); they use sudo.
+- One request per connection. Request size limit (64 KiB) from the start; per-uid rate limiting is M4.
+- A request that is not valid HTTP is refused by the HTTP library with an empty `400` or `431`; every other response has the envelope.
+- `POST /v1/reload` returns `{ revision, changed, restart_required }`. `access.socket_group` and `lifecycle.apply_timeout` need a restart.
 
 | Method | Path | Access | Purpose |
 |---|---|---|---|
@@ -434,7 +439,7 @@ Responses use the ADR-0005 envelope. `GET /v1/doctor` returns `200` with `ok: tr
 ```
 dns-manager status [--json]
 dns-manager doctor [--json]
-dns-manager reload
+dns-manager reload [--json]
 dns-manager version [--json]
 dns-manager completions <shell>
 dns-manager bootstrap [--dry-run] [--yes]
@@ -444,6 +449,8 @@ dns-manager daemon --config /etc/dns-manager/config.toml
 
 - Results on stdout, diagnostics on stderr.
 - Exit categories: `0` success, `2` usage/validation, `3` conflict (instance lock), `4` not found, `5` apply/runtime failure (including failed doctor checks), `6` daemon unreachable, `1` internal.
+- With `--json`, stdout holds the daemon's envelope as received. Failures that never reached the daemon use the same envelope, and stderr always has the readable form.
+- `version` also works without a daemon.
 - `bootstrap` and `teardown` run client-side as root and never go through the socket.
 - CLI errors print `error.code` plus `hint` when present, so scripts and humans see the same contract.
 
