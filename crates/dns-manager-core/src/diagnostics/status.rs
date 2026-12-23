@@ -202,6 +202,10 @@ pub enum WarningId {
     ConfigReloadFailed,
     /// Raised by the owner: the state file was unusable at startup.
     StateRecovered,
+    /// Raised by the owner: the network state cannot be read, so the address may be out of date.
+    NetworkUnreadable,
+    /// Raised by the owner: the state could not be saved. Changes that need it are not accepted.
+    StateNotSaved,
     /// A value from a newer daemon. Never produced, only read.
     #[serde(other)]
     Unknown,
@@ -210,13 +214,16 @@ pub enum WarningId {
 impl WarningId {
     const fn degrades(self) -> bool {
         match self {
-            Self::NoLanAddress | Self::ApplyFailed | Self::UnitNotActive | Self::StateRecovered => {
-                true
-            }
+            Self::NoLanAddress
+            | Self::ApplyFailed
+            | Self::UnitNotActive
+            | Self::StateRecovered
+            | Self::StateNotSaved => true,
             Self::ConfiguredInterfaceUnusable
             | Self::RevisionBehind
             | Self::AddressChangedRecently
             | Self::ConfigReloadFailed
+            | Self::NetworkUnreadable
             | Self::Unknown => false,
         }
     }
@@ -228,6 +235,8 @@ pub enum OwnerWarning {
     AddressChangedRecently,
     ConfigReloadFailed,
     StateRecovered,
+    NetworkUnreadable,
+    StateNotSaved,
 }
 
 impl From<OwnerWarning> for WarningId {
@@ -236,6 +245,8 @@ impl From<OwnerWarning> for WarningId {
             OwnerWarning::AddressChangedRecently => Self::AddressChangedRecently,
             OwnerWarning::ConfigReloadFailed => Self::ConfigReloadFailed,
             OwnerWarning::StateRecovered => Self::StateRecovered,
+            OwnerWarning::NetworkUnreadable => Self::NetworkUnreadable,
+            OwnerWarning::StateNotSaved => Self::StateNotSaved,
         }
     }
 }
@@ -623,7 +634,7 @@ mod tests {
     #[test]
     fn each_problem_has_a_warning_and_the_matching_daemon_state() {
         type Record = fn(&mut StatusFacts);
-        let cases: [(WarningId, DaemonState, Record); 8] = [
+        let cases: [(WarningId, DaemonState, Record); 10] = [
             (WarningId::NoLanAddress, DaemonState::Degraded, |facts| {
                 facts.set_address(AddressFacts {
                     degraded: Some("no LAN address".into()),
@@ -657,6 +668,12 @@ mod tests {
             }),
             (WarningId::StateRecovered, DaemonState::Degraded, |facts| {
                 facts.raise(OwnerWarning::StateRecovered, "loaded a backup");
+            }),
+            (WarningId::NetworkUnreadable, DaemonState::Ready, |facts| {
+                facts.raise(OwnerWarning::NetworkUnreadable, "no answer");
+            }),
+            (WarningId::StateNotSaved, DaemonState::Degraded, |facts| {
+                facts.raise(OwnerWarning::StateNotSaved, "disk full");
             }),
         ];
         for (id, state, record) in cases {

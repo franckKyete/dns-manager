@@ -1,1 +1,0 @@
-//! Periodic detection of drift.

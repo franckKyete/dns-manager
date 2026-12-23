@@ -9,18 +9,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dns_manager_core::config::{DnsConfig, Upstreams};
+use dns_manager_core::config::{self, DnsConfig, Upstreams};
 use dns_manager_core::dns::DropInFiles;
 use dns_manager_core::dns::apply::DnsManager;
 use dns_manager_core::dns::validate::SyntaxCheck;
 use dns_manager_core::dns::verify::Verifier;
 use dns_manager_core::domain::zone::TlsMode;
 use dns_manager_core::error::{ErrorCode, Result};
+use dns_manager_core::events::{Delivery, Event, EventBus, EventStream};
+use dns_manager_core::net::NetworkSnapshot;
 use dns_manager_core::paths::Paths;
 use dns_manager_core::reconcile::pipeline::{self, Applied, DesiredState, Failure, Rollback};
+use dns_manager_core::reconcile::{NetworkSource, Reconciler, Setup};
 use dns_manager_core::service::testing::timed_out;
 use dns_manager_core::service::traits::{UnitAction, UnitController, UnitState, UnitStateChange};
 use dns_manager_core::service::units;
+use dns_manager_core::state::StateStore;
 use futures::stream::BoxStream;
 
 const OLD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -445,4 +449,78 @@ async fn there_is_a_complete_live_file_at_every_moment() {
     host.apply(&desired(&["a.test"], OLD)).await.unwrap_err();
     done.store(true, Ordering::Relaxed);
     watcher.join().unwrap();
+}
+
+/// The configured address is used, so there is no need for facts.
+struct NoNetwork;
+
+#[async_trait]
+impl NetworkSource for NoNetwork {
+    async fn capture(&self) -> Result<NetworkSnapshot> {
+        Ok(NetworkSnapshot::default())
+    }
+}
+
+async fn wait_for(events: &mut EventStream, wanted: impl Fn(&Event) -> bool) {
+    let found = async {
+        while let Some(delivery) = events.next().await {
+            match delivery {
+                Delivery::Event(event) if wanted(&event) => return,
+                Delivery::Event(Event::ApplyFailed { error, .. }) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        panic!("the reconciler stopped");
+    };
+    tokio::time::timeout(TIMEOUT, found).await.unwrap();
+}
+
+#[tokio::test]
+async fn the_reconciler_keeps_dnsmasq_at_the_desired_state() {
+    let host = Host::new();
+    let config = |address| {
+        let text = format!(
+            "network.advertised_address = \"{address}\"
+             network.min_apply_interval = \"100ms\"
+             lifecycle.audit_interval = \"300ms\"
+             [[zones]]
+             name = \"a.test\""
+        );
+        config::parse(&text)
+    };
+    fs::create_dir_all(&host.paths.state_dir).unwrap();
+    let store = StateStore::new(&host.paths.state_dir);
+    let bus = EventBus::default();
+    let mut events = bus.subscribe();
+    let reconciler = Reconciler::new(Setup {
+        version: "0".into(),
+        config: config(OLD).unwrap(),
+        loaded: store.load("host").unwrap(),
+        store,
+        subsystems: vec![Arc::new(host.manager(SyntaxCheck::new(TIMEOUT)))],
+        units: host.service.clone(),
+        network: Arc::new(NoNetwork),
+        events: bus,
+    });
+    let handle = reconciler.handle();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(reconciler.run(async {
+        let _ = stopped.await;
+    }));
+
+    wait_for(&mut events, |e| matches!(e, Event::Applied { .. })).await;
+    host.assert_serves(OLD).await;
+
+    assert_eq!(handle.reload(config(NEW)).await.unwrap(), 2);
+    let applied = |event: &Event| matches!(event, Event::Applied { revision: 2, .. });
+    wait_for(&mut events, applied).await;
+    host.assert_serves(NEW).await;
+
+    fs::write(host.files.live(), "address=/a.test/203.0.113.9\n").unwrap();
+    wait_for(&mut events, applied).await;
+    assert!(host.live().contains(&format!("address=/a.test/{NEW}")));
+    host.assert_serves(NEW).await;
+
+    stop.send(()).unwrap();
+    task.await.unwrap();
 }
