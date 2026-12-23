@@ -27,15 +27,20 @@ pub async fn user(name: &str) -> Result<Option<Account>> {
         .filter(|account| account.name == name))
 }
 
-/// Whether the user with this id belongs to the group, be it as its primary group or as a listed
-/// member. False if either does not exist.
-pub async fn is_member(uid: u32, group: &str) -> Result<bool> {
-    let Some(entry) = getent("group", group).await? else {
+/// The id of a group. `None` means that it does not exist.
+pub async fn group_id(name: &str) -> Result<Option<u32>> {
+    Ok(group(name).await?.map(|group| group.gid))
+}
+
+/// Whether a process with these ids belongs to the group: it runs with the group, or its user has
+/// it as the primary group or is a listed member. False if the group does not exist.
+pub async fn is_member(uid: u32, gid: u32, name: &str) -> Result<bool> {
+    let Some(group) = group(name).await? else {
         return Ok(false);
     };
-    let Some(group) = parse_group(&entry).filter(|found| found.name == group) else {
-        return Ok(false);
-    };
+    if gid == group.gid {
+        return Ok(true);
+    }
     let Some(entry) = getent("passwd", &uid.to_string()).await? else {
         return Ok(false);
     };
@@ -49,6 +54,13 @@ struct Group {
     name: String,
     gid: u32,
     members: Vec<String>,
+}
+
+async fn group(name: &str) -> Result<Option<Group>> {
+    let entry = getent("group", name).await?;
+    Ok(entry
+        .and_then(|entry| parse_group(&entry))
+        .filter(|group| group.name == name))
 }
 
 /// The first entry for `key`, without its line end.
@@ -140,10 +152,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_primary_group_counts_as_membership() {
-        assert!(is_member(0, "root").await.unwrap());
-        assert!(!is_member(0, "no-such-group").await.unwrap());
-        assert!(!is_member(0, "0").await.unwrap());
-        assert!(!is_member(4_000_000_000, "root").await.unwrap());
+    async fn the_groups_of_the_user_and_of_the_process_count() {
+        const NOBODY: u32 = 4_000_000_000;
+        assert_eq!(group_id("root").await.unwrap(), Some(0));
+        assert_eq!(group_id("no-such-group").await.unwrap(), None);
+        assert!(is_member(0, NOBODY, "root").await.unwrap());
+        assert!(is_member(NOBODY, 0, "root").await.unwrap());
+        assert!(!is_member(NOBODY, NOBODY, "root").await.unwrap());
+        assert!(!is_member(0, 0, "no-such-group").await.unwrap());
+        assert!(!is_member(0, 0, "0").await.unwrap());
     }
 }

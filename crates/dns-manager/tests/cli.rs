@@ -8,9 +8,9 @@ fn dns_manager() -> Command {
 }
 
 #[test]
-fn version_prints_the_crate_version() {
+fn version_works_without_a_daemon() {
     dns_manager()
-        .arg("version")
+        .args(["--root", "/nonexistent", "version"])
         .assert()
         .success()
         .stdout(concat!("dns-manager ", env!("CARGO_PKG_VERSION"), "\n"))
@@ -36,13 +36,53 @@ fn help_lists_every_planned_command() {
 }
 
 #[test]
-fn daemon_stub_fails_and_says_why() {
-    dns_manager()
-        .args(["daemon", "--config", "/nonexistent.toml"])
-        .assert()
-        .failure()
-        .stdout("")
-        .stderr(predicate::str::contains("not implemented"));
+fn commands_fail_the_same_way_with_json() {
+    let output = dns_manager()
+        .args(["--root", "/nonexistent", "version", "--json"])
+        .output()
+        .expect("the command runs");
+    let versions: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert!(output.status.success());
+    assert_eq!(versions["ok"], true);
+    assert_eq!(versions["data"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        versions["data"]["daemon_error"]["code"],
+        "daemon-unreachable"
+    );
+    for command in ["status", "reload"] {
+        dns_manager()
+            .args(["--root", "/nonexistent", command, "--json"])
+            .assert()
+            .code(6)
+            .stdout(predicate::str::starts_with(
+                r#"{"ok":false,"error":{"code":"daemon-unreachable","#,
+            ))
+            .stderr(predicate::str::starts_with("error[daemon-unreachable]: "));
+    }
+}
+
+#[test]
+fn completions_go_to_stdout() {
+    for shell in ["bash", "zsh", "fish"] {
+        dns_manager()
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("bootstrap").and(predicate::str::contains("reload")))
+            .stderr("");
+    }
+    dns_manager().args(["completions", "dos"]).assert().code(2);
+}
+
+#[test]
+fn another_root_is_refused_where_the_host_would_change() {
+    for command in ["bootstrap", "teardown"] {
+        dns_manager()
+            .args(["--root", "/nonexistent", command, "--dry-run"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("--root"));
+    }
 }
 
 #[test]
