@@ -77,7 +77,7 @@ pub fn decide(args: &ChangeArgs, text: &str, blockers: &[DaemonError]) -> Result
     let printed = output::result(text.trim_end());
     if let Some((last, others)) = blockers.split_last() {
         for blocker in others {
-            output::failure(blocker);
+            output::report(blocker);
         }
         return Err(last.clone());
     }
