@@ -40,13 +40,16 @@ pub enum ErrorCode {
     Timeout,
     /// The daemon, or a service it depends on, cannot be reached.
     DaemonUnreachable,
+    /// A code from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ErrorCode {
     /// The category a CLI command exits with when it fails with this code.
     pub const fn exit_category(self) -> ExitCategory {
         match self {
-            Self::Internal => ExitCategory::Internal,
+            Self::Internal | Self::Unknown => ExitCategory::Internal,
             Self::InvalidConfig | Self::InvalidRequest | Self::InvalidHostname => {
                 ExitCategory::Usage
             }
@@ -78,6 +81,7 @@ impl ErrorCode {
             Self::ApplyFailed => "apply-failed",
             Self::Timeout => "timeout",
             Self::DaemonUnreachable => "daemon-unreachable",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -166,12 +170,23 @@ mod tests {
             (ErrorCode::ApplyFailed, 5),
             (ErrorCode::Timeout, 6),
             (ErrorCode::DaemonUnreachable, 6),
+            (ErrorCode::Unknown, 1),
         ];
         for (code, exit) in expected {
             assert_eq!(code.exit_category().code(), exit, "{code}");
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
         }
         assert_eq!(ExitCategory::Success.code(), 0);
+    }
+
+    #[test]
+    fn a_code_from_a_newer_daemon_keeps_its_message() {
+        let json = r#"{ "code": "quota-exceeded", "message": "too many routes" }"#;
+        let error: DaemonError = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            error,
+            DaemonError::new(ErrorCode::Unknown, "too many routes")
+        );
     }
 
     #[test]

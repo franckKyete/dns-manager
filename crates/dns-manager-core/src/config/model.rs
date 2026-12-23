@@ -60,7 +60,8 @@ pub struct NetworkConfig {
     /// Takes the Advertised Address from this interface. `advertised_address` wins over it.
     #[serde(deserialize_with = "empty_as_none")]
     pub advertised_interface: Option<String>,
-    /// Globs of interfaces to use even if they are virtual or excluded.
+    /// Globs of interfaces to use even if they are virtual or excluded. The other physical
+    /// interfaces stay in use.
     pub include_interfaces: Vec<String>,
     /// Globs of interfaces to ignore.
     pub exclude_interfaces: Vec<String>,
