@@ -43,7 +43,7 @@ fn every_section_can_be_overridden() {
         include_interfaces = ["br-lan"]
         exclude_interfaces = []
         debounce_interval = "500ms"
-        min_apply_interval = "2s"
+        min_apply_interval = "7s"
         safety_poll_interval = "1m"
         [dns]
         upstreams = ["10.0.0.1", "2606:4700:4700::1111"]
@@ -75,7 +75,7 @@ fn every_section_can_be_overridden() {
     assert_eq!(config.network.include_interfaces, ["br-lan"]);
     assert!(config.network.exclude_interfaces.is_empty());
     assert_eq!(config.network.debounce_interval, Duration::from_millis(500));
-    assert_eq!(config.network.min_apply_interval, Duration::from_secs(2));
+    assert_eq!(config.network.min_apply_interval, Duration::from_secs(7));
     assert_eq!(config.network.safety_poll_interval, Duration::from_secs(60));
     let servers: [IpAddr; 2] = [
         "10.0.0.1".parse().unwrap(),
@@ -161,7 +161,7 @@ fn a_rejected_value_is_reported_under_its_key() {
             "network.debounce_interval: ",
         ),
         (
-            "network.min_apply_interval = \"0s\"",
+            "network.min_apply_interval = \"4s\"",
             "network.min_apply_interval: ",
         ),
         (

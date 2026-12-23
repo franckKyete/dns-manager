@@ -481,12 +481,14 @@ async fn the_reconciler_keeps_dnsmasq_at_the_desired_state() {
     let config = |address| {
         let text = format!(
             "network.advertised_address = \"{address}\"
-             network.min_apply_interval = \"100ms\"
              lifecycle.audit_interval = \"300ms\"
              [[zones]]
              name = \"a.test\""
         );
-        config::parse(&text)
+        config::parse(&text).map(|mut config| {
+            config.network.min_apply_interval = Duration::from_millis(100);
+            config
+        })
     };
     fs::create_dir_all(&host.paths.state_dir).unwrap();
     let store = StateStore::new(&host.paths.state_dir);

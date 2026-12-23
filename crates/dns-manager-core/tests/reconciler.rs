@@ -55,6 +55,9 @@ struct Fake {
     /// Each apply needs a permit.
     gate: Semaphore,
     busy: AtomicBool,
+    /// How long an apply takes, and when each began.
+    takes: Mutex<Duration>,
+    applies: Mutex<Vec<Duration>>,
 }
 
 impl Fake {
@@ -68,6 +71,8 @@ impl Fake {
             panics: AtomicBool::new(false),
             gate: Semaphore::new(Semaphore::MAX_PERMITS),
             busy: AtomicBool::new(false),
+            takes: Mutex::default(),
+            applies: Mutex::default(),
         })
     }
 
@@ -129,7 +134,10 @@ impl Subsystem for Fake {
     }
     async fn apply(&self) -> Result<()> {
         assert!(!self.busy.swap(true, Ordering::Relaxed), "runs overlap");
+        self.applies.lock().unwrap().push(self.started.elapsed());
         self.gate.acquire().await.unwrap().forget();
+        let takes = *self.takes.lock().unwrap();
+        sleep(takes).await;
         self.busy.store(false, Ordering::Relaxed);
         self.step("apply")
     }
@@ -409,8 +417,11 @@ async fn a_failing_subsystem_backs_off_alone_and_recovers_with_a_change() {
     let host = Host::new(A);
     let (broken, healthy) = (Fake::new(), Fake::new());
     broken.fail(&["validate"]);
-    let extra = "network.min_apply_interval = \"100ms\"";
-    let daemon = host.start(config(extra), &[&broken, &healthy]);
+    let quick = |mut config: Config| {
+        config.network.min_apply_interval = ms(100);
+        config
+    };
+    let daemon = host.start(quick(ttl(30)), &[&broken, &healthy]);
     sleep(ms(20_000)).await;
     let expected = [200, 1200, 3200, 7200, 15200].map(ms);
     assert_eq!(broken.run_times(), expected);
@@ -418,8 +429,7 @@ async fn a_failing_subsystem_backs_off_alone_and_recovers_with_a_change() {
 
     // The next retry would be at 31.2 s.
     broken.fail(&[]);
-    let fixed = config(&format!("{extra}\ndns.record_ttl = 60"));
-    daemon.handle.reload(Ok(fixed)).await.unwrap();
+    daemon.handle.reload(Ok(quick(ttl(60)))).await.unwrap();
     sleep(secs(1)).await;
     for fake in [&broken, &healthy] {
         assert_eq!(fake.live(), format!("{A} 60"));
@@ -432,8 +442,7 @@ async fn a_failing_subsystem_backs_off_alone_and_recovers_with_a_change() {
     sleep(ms(500)).await;
     assert_eq!(broken.rendered().len(), 6 + 1);
     // Nothing had to change, so nothing was validated.
-    let changed = config(&format!("{extra}\ndns.record_ttl = 90"));
-    daemon.handle.reload(Ok(changed)).await.unwrap();
+    daemon.handle.reload(Ok(quick(ttl(90)))).await.unwrap();
     sleep(ms(1300)).await;
     assert_eq!(broken.rendered().len(), 7 + 2);
     assert_eq!(healthy.live(), format!("{A} 90"));
@@ -835,4 +844,174 @@ async fn stopping_waits_for_the_run_in_progress_but_not_forever() {
         assert_eq!(error.code, ErrorCode::DaemonUnreachable);
         assert_eq!(host.stored().revision, 1);
     }
+}
+
+/// Asserts that systemd would not have refused any start: at most 5 in 10 seconds.
+fn assert_within_start_limit(dns: &Fake) {
+    let applies = dns.applies.lock().unwrap();
+    assert!(applies.len() >= 6, "{applies:?}");
+    for (index, start) in applies.iter().enumerate() {
+        let window = applies[index..].iter();
+        let count = window.take_while(|at| **at <= *start + secs(10)).count();
+        assert!(count <= 5, "{count} starts from {start:?}: {applies:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dnsmasq_never_restarts_more_often_than_systemd_allows() {
+    // With and without a failure that takes a second start to roll back.
+    for (failing, storm) in [(true, false), (true, true), (false, true)] {
+        let host = Host::new(A);
+        let dns = Fake::new();
+        *dns.takes.lock().unwrap() = ms(50);
+        if failing {
+            dns.fail(&["apply"]);
+        }
+        let daemon = host.start(config(""), &[&dns]);
+        for value in 0..200 {
+            if storm {
+                daemon.handle.reload(Ok(ttl(100 + value))).await.unwrap();
+            }
+            sleep(ms(300)).await;
+        }
+        assert_within_start_limit(&dns);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn booting_before_dhcp_keeps_the_stored_address() {
+    let host = Host::new(A);
+    let dns = Fake::new();
+    let daemon = host.start(config(""), &[&dns]);
+    sleep(secs(1)).await;
+    daemon.stop.cancel();
+    daemon.task.await.unwrap();
+
+    host.network.set(Ipv4Addr::LOCALHOST);
+    let mut daemon = host.start(config(""), &[&dns]);
+    sleep(secs(9)).await;
+    assert_eq!(daemon.events(), ["apply-started", "applied"]);
+    let status = daemon.status();
+    assert_eq!(status.node.advertised_address, Some(A));
+    assert_eq!(status.node.reason.as_deref(), Some("last known address"));
+    assert_eq!(status.daemon.state, DaemonState::Degraded);
+    assert_eq!(daemon.warnings(), [WarningId::NoLanAddress]);
+
+    // A reload does not cut the wait short, whatever it changes.
+    let other = config("network.exclude_interfaces = [\"docker*\"]");
+    daemon.handle.reload(Ok(other)).await.unwrap();
+    sleep(ms(100)).await;
+    assert_eq!(daemon.status().node.advertised_address, Some(A));
+
+    // DHCP is done, with the same address.
+    host.network.set(A);
+    sleep(secs(3)).await;
+    assert_eq!(daemon.status().daemon.state, DaemonState::Ready);
+    assert_eq!(daemon.status().daemon.revision, 1);
+    assert!(!daemon.events().contains(&"address-changed".to_owned()));
+    assert_eq!(dns.applies.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn loopback_is_accepted_after_the_grace_period_and_left_quickly() {
+    let host = Host::new(A);
+    let dns = Fake::new();
+    let daemon = host.start(config(""), &[&dns]);
+    sleep(secs(1)).await;
+    daemon.stop.cancel();
+    daemon.task.await.unwrap();
+
+    host.network.set(Ipv4Addr::LOCALHOST);
+    let daemon = host.start(config(""), &[&dns]);
+    // What cannot be read does not count as a missing LAN, even after the grace period.
+    sleep(secs(20)).await;
+    host.network.fail();
+    sleep(secs(15)).await;
+    assert_eq!(daemon.status().node.advertised_address, Some(A));
+    assert_eq!(daemon.warnings(), [WarningId::NetworkUnreadable]);
+    host.network.set(Ipv4Addr::LOCALHOST);
+    sleep(secs(3)).await;
+    assert_eq!(
+        daemon.status().node.advertised_address,
+        Some(Ipv4Addr::LOCALHOST)
+    );
+    assert_eq!(daemon.warnings()[0], WarningId::NoLanAddress);
+
+    // One quick poll to see it, and the debounce to confirm it.
+    host.network.set(B);
+    sleep(ms(4100)).await;
+    assert_eq!(daemon.status().node.advertised_address, Some(B));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configured_loopback_address_counts_at_once() {
+    let host = Host::new(A);
+    let dns = Fake::new();
+    let daemon = host.start(config(""), &[&dns]);
+    sleep(secs(1)).await;
+    daemon.stop.cancel();
+    daemon.task.await.unwrap();
+    let explicit = "network.advertised_address = \"127.0.0.1\"";
+    let _daemon = host.start(config(explicit), &[&dns]);
+    sleep(secs(1)).await;
+    assert_eq!(dns.live(), "127.0.0.1 30");
+}
+
+#[tokio::test(start_paused = true)]
+async fn reloads_neither_delay_nor_hasten_a_changed_address() {
+    let host = Host::new(A);
+    let dns = Fake::new();
+    let daemon = host.start(config(""), &[&dns]);
+    sleep(secs(10)).await;
+    let address = || daemon.status().node.advertised_address;
+
+    // The first reload reads the network again and sees the new address.
+    host.network.set(B);
+    for value in 0..19 {
+        let extra = format!("network.safety_poll_interval = \"{}s\"", 30 + value % 2);
+        daemon.handle.reload(Ok(config(&extra))).await.unwrap();
+        sleep(ms(100)).await;
+        assert_eq!(address(), Some(A));
+    }
+    sleep(ms(200)).await;
+    assert_eq!(address(), Some(B));
+
+    // An unrelated change of the policy does not confirm the facts either.
+    host.network.set(A);
+    daemon.handle.reconcile().await.unwrap();
+    sleep(ms(500)).await;
+    let policy = "network.exclude_interfaces = [\"docker*\"]";
+    daemon.handle.reload(Ok(config(policy))).await.unwrap();
+    assert_eq!(address(), Some(B));
+    sleep(ms(1900)).await;
+    assert_eq!(address(), Some(B));
+    sleep(ms(200)).await;
+    assert_eq!(address(), Some(A));
+
+    // With settled facts, a policy that makes the difference counts at once.
+    let policy = format!("network.advertised_address = \"{B}\"");
+    daemon.handle.reload(Ok(config(&policy))).await.unwrap();
+    assert_eq!(address(), Some(B));
+    daemon.handle.reload(Ok(config(""))).await.unwrap();
+    assert_eq!(address(), Some(A));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_configured_address_needs_no_advice_and_no_network() {
+    let host = Host::new(A);
+    let dns = Fake::new();
+    let daemon = host.start(config(""), &[&dns]);
+    sleep(secs(1)).await;
+    host.network.fail();
+    sleep(secs(30)).await;
+    assert_eq!(daemon.warnings(), [WarningId::NetworkUnreadable]);
+
+    let explicit = format!("network.advertised_address = \"{B}\"");
+    daemon.handle.reload(Ok(config(&explicit))).await.unwrap();
+    sleep(secs(60)).await;
+    let status = daemon.status();
+    assert_eq!(status.node.advertised_address, Some(B));
+    assert_eq!(daemon.warnings(), [WarningId::AddressChangedRecently]);
+    let message = &status.warnings[0].message;
+    assert!(!message.contains("DHCP"), "{message}");
 }

@@ -196,7 +196,7 @@ pub enum WarningId {
     UnitNotActive,
     /// Derived: a subsystem has not applied the current revision.
     RevisionBehind,
-    /// Raised by the owner: devices may hold the old address; a DHCP reservation is advised.
+    /// Raised by the owner: devices may hold the old address.
     AddressChangedRecently,
     /// Raised by the owner: the changed `config.toml` is invalid and the previous one is in use.
     ConfigReloadFailed,

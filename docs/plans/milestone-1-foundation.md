@@ -209,7 +209,7 @@ advertised_interface = ""            # explicit override (tier 1)
 include_interfaces = []
 exclude_interfaces = ["docker*","veth*","br-*","virbr*","wg*","tun*","tailscale*","zt*"]
 debounce_interval = "2s"
-min_apply_interval = "5s"
+min_apply_interval = "5s"            # at least 5s
 safety_poll_interval = "30s"
 
 [dns]
@@ -236,6 +236,7 @@ Rules:
 - Zone names are canonicalized to lowercase and must be valid multi-label names.
 - `upstreams` accepts a non-empty IP list or the literal `"inherit"`; anything else is a validation error. `"inherit"` is also an error when no real-upstreams file is available (ADR-0009).
 - SIGHUP (and `POST /v1/reload`) parses into a candidate `Config`. On error the running config is kept and a warning event is emitted. Only reloadable fields are swapped; changing `state_dir` or the socket path requires a restart and is reported as such.
+- `min_apply_interval` must be at least 5 s: systemd refuses more than 5 starts in 10 s, and a failed apply uses two.
 - `[logging]` (`level`, `format`) is reserved for M5; M1 logs compactly to stderr, which systemd captures.
 
 ---
@@ -276,7 +277,7 @@ Tiers, in order (ADR-0004):
 ### 6.3 M1 scheduling
 
 - Snapshot at startup, at each audit tick, after a reload, and every `safety_poll_interval` (30 s).
-- A different address counts once every snapshot agreed on it for `debounce_interval` (2 s); a snapshot at the end of that time confirms it. The first selection after a start counts at once. A snapshot that fails keeps the address and raises a warning.
+- A different address counts once every snapshot agreed on it for `debounce_interval` (2 s); a snapshot at the end of that time confirms it. The first selection after a start counts at once, except that a missing LAN does not replace a stored LAN address in the first 30 s, because DHCP may not be done yet. While there is no LAN, the network is read about every `debounce_interval`. A snapshot that fails keeps the address and raises a warning.
 - If the selected address differs from the node record: update `node.advertised_address`, increment `revision`, persist, emit `AddressChanged { old, new, reason }`, wake the reconciler.
 - Per-subsystem `min_apply_interval` (5 s) is enforced by the scheduler, not the selector.
 - Unit tests are table-driven over snapshot fixtures: Wi-Fi default route, VPN default route, docker-only, no carrier, explicit address, explicit interface, loopback-only.

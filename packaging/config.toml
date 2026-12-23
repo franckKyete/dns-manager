@@ -12,7 +12,7 @@ advertised_interface = ""            # always advertise the address of this inte
 include_interfaces = []
 exclude_interfaces = ["docker*", "veth*", "br-*", "virbr*", "wg*", "tun*", "tailscale*", "zt*"]
 debounce_interval = "2s"             # at most 10s
-min_apply_interval = "5s"
+min_apply_interval = "5s"            # at least 5s, or systemd refuses to restart dnsmasq
 safety_poll_interval = "30s"
 
 [dns]

@@ -11,10 +11,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, sleep_until, timeout};
 
-use super::address::{AddressWatch, NetworkSource, facts};
+use super::address::{AddressWatch, NetworkSource, facts, same_policy};
 use super::pipeline::{self, Applied, DesiredState, Failure, Rollback, Subsystem};
 use super::scheduler::{Cause, Ended, Schedule};
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, NetworkConfig};
 use crate::diagnostics::status::{
     AddressFacts, DaemonState, OwnerWarning, StatusPublisher, StatusSnapshot,
 };
@@ -22,7 +22,7 @@ use crate::domain::node::NodeState;
 use crate::domain::zone::managed_zones;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::{Event, EventBus, SubsystemId};
-use crate::net::{NetworkSnapshot, Selection};
+use crate::net::{NetworkSnapshot, Selection, SelectionReason};
 use crate::service::traits::UnitController;
 use crate::service::units;
 use crate::state::{Loaded, Origin, State, StateError, StateStore};
@@ -31,6 +31,10 @@ use crate::time::Timestamp;
 const INPUTS: usize = 64;
 /// Long enough for a restart with its verification. The unit is stopped by force after 30 s.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+/// How long after the start a missing LAN is taken for one that is still coming up.
+const LAN_GRACE: Duration = Duration::from_secs(30);
+/// Without a LAN, the network is read this often, or every debounce interval if that is longer.
+const OFFLINE_POLL: Duration = Duration::from_secs(1);
 /// How long to advise a DHCP reservation. Other devices forget the old address sooner, but the
 /// user has to get a chance to read it.
 const ADVISE_FOR: Duration = Duration::from_secs(60 * 60);
@@ -74,10 +78,15 @@ pub struct Reconciler {
     selected: bool,
     /// The address may be applied. Until then the stored one is probably out of date.
     ready: bool,
+    /// The network facts show no LAN, or did when the address in use was selected.
+    offline: bool,
+    /// The last attempt to read the network state failed.
+    unreadable: bool,
     /// The last address that other devices could use, and may still have.
     last_lan_address: Option<Ipv4Addr>,
     advise_until: Option<Instant>,
     capturing: bool,
+    started_at: Instant,
     polled_at: Instant,
     audited_at: Instant,
 
@@ -207,9 +216,12 @@ impl Reconciler {
             address: AddressWatch::default(),
             selected: false,
             ready: false,
+            offline: false,
+            unreadable: false,
             last_lan_address: address_of(&state).filter(|address| !address.is_loopback()),
             advise_until: None,
             capturing: false,
+            started_at: now,
             polled_at: now,
             audited_at: now,
             lanes: lanes.collect(),
@@ -236,7 +248,8 @@ impl Reconciler {
     pub async fn run(mut self, shutdown: impl Future<Output = ()>) {
         let mut shutdown = std::pin::pin!(shutdown);
         self.report_origin();
-        self.audited_at = Instant::now();
+        self.started_at = Instant::now();
+        self.audited_at = self.started_at;
         self.capture();
         loop {
             let wake_at = self.wake_at();
@@ -292,11 +305,22 @@ impl Reconciler {
             .filter_map(|lane| lane.schedule.due(network.min_apply_interval));
         runs.chain(confirm_at)
             .chain(self.advise_until)
-            .chain([self.polled_at + network.safety_poll_interval])
+            .chain([self.polled_at + self.poll_interval(network)])
             .fold(
                 self.audited_at + config.lifecycle.audit_interval,
                 Instant::min,
             )
+    }
+
+    /// Without a LAN nothing works for other devices, so its return should not go unnoticed for
+    /// long.
+    fn poll_interval(&self, network: &NetworkConfig) -> Duration {
+        if self.offline {
+            let interval = network.debounce_interval.max(OFFLINE_POLL);
+            interval.min(network.safety_poll_interval)
+        } else {
+            network.safety_poll_interval
+        }
     }
 
     async fn do_what_is_due(&mut self) {
@@ -317,7 +341,7 @@ impl Reconciler {
             }
         }
         let confirm_at = self.address.confirm_at(network.debounce_interval);
-        if now >= self.polled_at + network.safety_poll_interval
+        if now >= self.polled_at + self.poll_interval(network)
             || confirm_at.is_some_and(|at| now >= at)
         {
             self.capture();
@@ -405,13 +429,11 @@ impl Reconciler {
     async fn reload(&mut self, candidate: Result<Config>) -> Result<u64> {
         let config = candidate?;
         let running = self.config.borrow().clone();
-        // A changed policy applies to the known facts at once, so that one revision covers it all.
-        let selection = if config.network == running.network {
-            None
-        } else {
-            self.address.select(&config.network)
-        };
         let old = address_of(&self.state);
+        let new_policy = !same_policy(&config.network, &running.network);
+        let selection = new_policy
+            .then(|| self.reselect(&config.network, &running.network))
+            .flatten();
         let mut state = self.state.clone();
         if let Some(selection) = &selection {
             state.node.advertised_address = Some(selection.address.into());
@@ -428,13 +450,35 @@ impl Reconciler {
         self.status
             .update(|facts| facts.clear(OwnerWarning::ConfigReloadFailed));
         self.publish_desired();
-        self.address.start_over();
+        if new_policy {
+            self.address.start_over();
+        }
         if let Some(selection) = selection {
             self.selection_adopted(old, &selection);
+        }
+        if self.config.borrow().network.advertised_address.is_some() {
+            self.set_unreadable(None);
         }
         self.capture();
         self.request_runs();
         Ok(self.state.revision)
+    }
+
+    /// The address that a new policy gives at once, so that one revision covers the whole reload.
+    ///
+    /// `None` leaves it to the next snapshots, because the policy is not what makes the
+    /// difference: the facts themselves changed and are not confirmed yet, or show no LAN.
+    fn reselect(&self, new: &NetworkConfig, old: &NetworkConfig) -> Option<Selection> {
+        let selection = self.address.select(new)?;
+        let confirmed = || {
+            let before = self.address.select(old).map(|before| before.address);
+            self.selected && before == address_of(&self.state)
+        };
+        match selection.reason {
+            SelectionReason::ConfiguredOverride => Some(selection),
+            SelectionReason::NoLanAddress => None,
+            _ => confirmed().then_some(selection),
+        }
     }
 
     // ---- network ----
@@ -457,29 +501,38 @@ impl Reconciler {
 
     async fn network_read(&mut self, result: Result<NetworkSnapshot>) {
         self.capturing = false;
+        let config = self.config.borrow().clone();
         match result {
             Ok(snapshot) => {
-                self.status
-                    .update(|facts| facts.clear(OwnerWarning::NetworkUnreadable));
+                self.set_unreadable(None);
                 self.address.record(snapshot);
             }
             Err(error) => {
-                tracing::warn!(%error, "cannot read the network state, keeping the address");
-                let message = format!("the advertised address may be out of date: {error}");
-                self.status
-                    .update(|facts| facts.raise(OwnerWarning::NetworkUnreadable, message));
                 self.address.start_over();
-                if self.selected {
+                // A configured address does not depend on what could not be read.
+                if config.network.advertised_address.is_none() {
+                    self.set_unreadable(Some(&error));
+                    self.use_last_known_address(None);
                     return;
                 }
             }
         }
-        let config = self.config.borrow().clone();
         let Some(selection) = self.address.select(&config.network) else {
-            self.use_last_known_address();
             return;
         };
         let current = address_of(&self.state);
+        let no_lan = selection.reason == SelectionReason::NoLanAddress;
+        self.offline |= no_lan;
+        // At boot the daemon is often faster than DHCP.
+        if no_lan
+            && !self.selected
+            && current.is_some_and(|address| !address.is_loopback())
+            && self.started_at.elapsed() < LAN_GRACE
+        {
+            let problem = "no LAN address yet, keeping the last known one";
+            self.use_last_known_address(Some(problem));
+            return;
+        }
         let debounce = config.network.debounce_interval;
         let settled = self
             .address
@@ -495,7 +548,7 @@ impl Reconciler {
             state.node.advertised_address = Some(selection.address.into());
             if self.accept(state).await.is_err() {
                 // The next poll tries again.
-                self.use_last_known_address();
+                self.use_last_known_address(None);
                 return;
             }
         }
@@ -511,6 +564,7 @@ impl Reconciler {
         let new = selection.address;
         self.selected = true;
         self.ready = true;
+        self.offline = selection.reason == SelectionReason::NoLanAddress;
         let outdated = if new.is_loopback() {
             None
         } else {
@@ -521,13 +575,19 @@ impl Reconciler {
         if outdated.is_some() {
             self.advise_until = Some(Instant::now() + ADVISE_FOR);
         }
+        // Whoever configured the address itself has seen to that already.
+        let advice = if self.config.borrow().network.advertised_address.is_some() {
+            ""
+        } else {
+            ", and a DHCP reservation in the router would keep it stable"
+        };
         self.publish_desired();
         self.status.update(|status| {
             status.set_address(facts(selection));
             if let Some(last) = outdated {
                 let message = format!(
                     "the advertised address changed from {last} to {new}; other devices may use the \
-                     old one for a while, and a DHCP reservation in the router would keep it stable"
+                     old one for a while{advice}"
                 );
                 status.raise(OwnerWarning::AddressChangedRecently, message);
             }
@@ -542,22 +602,46 @@ impl Reconciler {
     }
 
     /// At startup, a stored address is better than none while a better one cannot be had.
-    fn use_last_known_address(&mut self) {
-        let Some(address) = address_of(&self.state).filter(|_| !self.ready) else {
+    ///
+    /// `problem` says why other devices cannot use it now, if that is known.
+    fn use_last_known_address(&mut self, problem: Option<&str>) {
+        if self.selected {
+            return;
+        }
+        let Some(address) = address_of(&self.state) else {
             return;
         };
-        self.ready = true;
+        let loopback = address
+            .is_loopback()
+            .then_some("the last known address is loopback");
         self.status.update(|facts| {
             facts.set_address(AddressFacts {
                 address,
                 reason: "last known address".into(),
-                degraded: address
-                    .is_loopback()
-                    .then(|| "the last known address is loopback".into()),
+                degraded: problem.or(loopback).map(Into::into),
                 notice: None,
             });
         });
-        self.request_runs();
+        if !self.ready {
+            self.ready = true;
+            self.request_runs();
+        }
+    }
+
+    /// Logs and shows the first failure in a row, and takes the warning back with `None`.
+    fn set_unreadable(&mut self, error: Option<&DaemonError>) {
+        if let Some(error) = error {
+            if !self.unreadable {
+                tracing::warn!(%error, "cannot read the network state, keeping the address");
+            }
+            let message = format!("the advertised address may be out of date: {error}");
+            self.status
+                .update(|facts| facts.raise(OwnerWarning::NetworkUnreadable, message));
+        } else {
+            self.status
+                .update(|facts| facts.clear(OwnerWarning::NetworkUnreadable));
+        }
+        self.unreadable = error.is_some();
     }
 
     // ---- runs ----

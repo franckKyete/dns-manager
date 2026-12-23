@@ -79,6 +79,14 @@ impl AddressWatch {
     }
 }
 
+/// Whether [`select`] follows the same rules for both.
+pub(super) fn same_policy(a: &NetworkConfig, b: &NetworkConfig) -> bool {
+    a.advertised_address == b.advertised_address
+        && a.advertised_interface == b.advertised_interface
+        && a.include_interfaces == b.include_interfaces
+        && a.exclude_interfaces == b.exclude_interfaces
+}
+
 pub(super) fn facts(selection: &Selection) -> AddressFacts {
     AddressFacts {
         address: selection.address,
