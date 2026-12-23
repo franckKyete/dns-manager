@@ -1,0 +1,20 @@
+// Lets the dns-manager daemon, which runs without privileges, control the two services it
+// configures. See polkit(8). The interpreter only understands ECMAScript 5.
+//
+// A rule that does not apply must return nothing: NO would also overrule administrators, and the
+// *_KEEP results would extend the authorization to every other unit for some minutes.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" ||
+        subject.user !== "dns-manager") {
+        return undefined;
+    }
+
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if ((unit === "dnsmasq.service" || unit === "caddy.service") &&
+        (verb === "start" || verb === "reload" || verb === "restart" ||
+         verb === "reload-or-restart")) {
+        return polkit.Result.YES;
+    }
+    return undefined;
+});

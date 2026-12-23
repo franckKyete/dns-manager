@@ -1,0 +1,53 @@
+[Unit]
+Description=dns-manager daemon
+After=network.target dnsmasq.service caddy.service
+Wants=dnsmasq.service caddy.service
+
+[Service]
+Type=notify
+User=dns-manager
+Group=dns-manager
+ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+StateDirectory=dns-manager
+StateDirectoryMode=0751
+RuntimeDirectory=dns-manager
+RuntimeDirectoryMode=0750
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# /proc must stay readable for cross-UID PID liveness (ADR-0005)
+ProtectProc=default
+ProcSubset=all
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+# The one narrow writable location outside the state directory
+ReadWritePaths=/etc/dnsmasq.d/dns-manager
+
+[Install]
+WantedBy=multi-user.target
