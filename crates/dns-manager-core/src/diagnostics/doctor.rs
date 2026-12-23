@@ -101,8 +101,8 @@ impl Doctor {
     /// The most that [`run`](Self::run) can take: it looks twice if something changed meanwhile.
     pub const RUN_LIMIT: Duration = FACT_TIMEOUT.saturating_mul(2);
 
-    /// Runs every check. Takes a few milliseconds if all is well, and never fails as a whole: what cannot
-    /// be found out is reported by the check that needed it.
+    /// Runs every check. Takes a few milliseconds if all is well, and never fails as a whole: what
+    /// cannot be found out is reported by the check that needed it.
     pub async fn run(&self) -> DoctorReport {
         let mut facts = self.gather().await;
         if self.is_outdated(&facts) {
