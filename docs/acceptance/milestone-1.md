@@ -109,7 +109,7 @@ sudo dns-manager bootstrap --yes
 systemctl is-active dnsmasq; systemctl is-enabled dnsmasq
 ```
 
-- [ ] The first run ends with `Nothing was changed.`, the last with `This host is prepared. Nothing to change.`
+- [ ] The first run ends with `Nothing was changed.`, the last says `This host is prepared. Nothing to change.` Both of the last two name what is next: `sudo systemctl enable --now dns-manager`.
 - [ ] dnsmasq is `active` and `enabled`.
 
 ## 5. Start the daemon

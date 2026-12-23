@@ -351,10 +351,17 @@ impl SystemdSupervisor {
 
 If an attacker were to exploit a memory corruption or logic vulnerability inside `dns-manager`:
 1. **Cannot control other services**: Any attempt to invoke `RestartUnit("sshd.service")` or `StopUnit("firewalld.service")` is blocked by Polkit because the unit name or verb does not match the allowlist in `50-dns-manager.rules`.
-2. **Cannot escalate to root via unit modifications**:
+2. **Can escalate to root through the dnsmasq drop-in.**
+
+   > Corrected: this section said that the daemon's user cannot escalate to root. Only the unit files are out of its reach.
+
+   - dnsmasq starts as root and reads the drop-in, which the daemon's user owns. A `conf-script=` or `dhcp-script=` line in it runs a program as root, and the polkit rule lets the same user restart dnsmasq. So control of the daemon's user means root.
+   - Whether to install the tested mitigation is an open decision: see `docs/plans/milestone-1-foundation.md` §16.
+
+   The unit files themselves are protected:
    - `dnsmasq.service` and `caddy.service` unit files reside in `/usr/lib/systemd/system/` or `/etc/systemd/system/` and are strictly owned by `root`.
    - `dns-manager` cannot modify `ExecStart=` or inject pre-exec scripts into the unit files.
-   - When `RestartUnit` is executed, systemd launches the official, untampered executables with their existing permissions.
+   - When `RestartUnit` is executed, systemd launches the official, untampered executables, but as root, and with the configuration that the daemon wrote.
 3. **Cannot modify unit file enablement**: Enabling, disabling, or masking units requires `org.freedesktop.systemd1.manage-unit-files`, which is NOT granted by the Polkit rule.
 
 ### 5.3 Hardening the Daemon Service Unit (`dns-manager.service`)
