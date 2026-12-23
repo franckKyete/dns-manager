@@ -383,7 +383,7 @@ Every `audit_interval` (60 s): re-render everything, compare hashes, re-check un
 ### 8.5 Read model and startup
 
 - The core publishes `Arc<StatusSnapshot>` through a `watch` channel; request handlers read the latest value and never take a lock.
-- Startup: lock → load state → give leases a full TTL and drop lapsed PID and path bindings (ADR-0008; no bindings exist in M1) → bind socket → `sd_notify(READY=1)` with `STATUS=reconciling` → snapshot/select → full reconcile → `STATUS=ready` when applied revisions match desired.
+- Startup: signal handlers → config → lock (only as the owner of the state directory) → load state → give leases a full TTL and drop lapsed PID and path bindings (ADR-0008; no bindings exist in M1) → bind socket → `sd_notify(READY=1)` with `STATUS=reconciling` → snapshot/select → full reconcile → `STATUS=ready` when applied revisions match desired.
 
 ---
 
@@ -421,7 +421,7 @@ pub trait UnitController {
 - `Standard` is checked for every request, by the groups of the caller's user and the group its process runs with. A failed lookup counts as "not a member". The daemon's own user gets no special treatment.
 - The daemon gives the socket and `/run/dns-manager` to `socket_group`, so its user has to be a member of a group other than its own. If that fails, only root can use the socket, and the log says why.
 - Members of `admin_group` who are not in `socket_group` cannot open the socket (mode `0660`); they use sudo.
-- One request per connection. Request size limit (64 KiB) from the start; per-uid rate limiting is M4.
+- One request per connection. At most 16 connections per user and 64 for all of them; root has room of its own. Request size limit (64 KiB) from the start; per-uid rate limiting is M4.
 - A request that is not valid HTTP is refused by the HTTP library with an empty `400` or `431`; every other response has the envelope.
 - `POST /v1/reload` returns `{ revision, changed, restart_required }`. `access.socket_group` and `lifecycle.apply_timeout` need a restart.
 
@@ -570,7 +570,9 @@ The "Caddy import present" check arrives with the proxy manager in M2 (ADR-0007)
 ```ini
 [Unit]
 Description=dns-manager daemon
-After=network.target dnsmasq.service caddy.service
+After=network.target
+# No After= for these: when both units change at once, systemd would hold back the restart of dnsmasq
+# until the daemon has stopped, while the daemon waits for that restart
 Wants=dnsmasq.service caddy.service
 
 [Service]
@@ -578,6 +580,8 @@ Type=notify
 User=dns-manager
 Group=dns-manager
 ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
+# An invalid file does not fail this: `dns-manager reload` reports it
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 # Retrying cannot fix an invalid configuration (2) or a second instance (3)

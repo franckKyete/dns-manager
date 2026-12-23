@@ -1,9 +1,13 @@
 //! Readiness notifications to systemd. They do nothing if it did not start the daemon.
 
 use std::io;
+use std::sync::{Mutex, PoisonError};
 
 use dns_manager_core::diagnostics::status::{DaemonState, StatusSnapshot};
 use sd_notify::NotifyState;
+
+/// Global, as the notification socket is. Held while sending, so that the order is certain.
+static STOPPING: Mutex<bool> = Mutex::new(false);
 
 /// The daemon answers on its socket, or a reload is over.
 pub fn ready() {
@@ -19,8 +23,11 @@ pub fn reloading() {
     }
 }
 
+/// The last notification: whatever comes after it is dropped, such as the end of a reload.
 pub fn stopping() {
-    send(&[NotifyState::Stopping, NotifyState::Status("stopping")]);
+    let mut stopping = STOPPING.lock().unwrap_or_else(PoisonError::into_inner);
+    deliver(&[NotifyState::Stopping, NotifyState::Status("stopping")]);
+    *stopping = true;
 }
 
 /// Shows the condition of the daemon in `systemctl status`.
@@ -35,6 +42,13 @@ pub fn status(snapshot: &StatusSnapshot) {
 }
 
 fn send(states: &[NotifyState<'_>]) {
+    let stopping = STOPPING.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*stopping {
+        deliver(states);
+    }
+}
+
+fn deliver(states: &[NotifyState<'_>]) {
     if let Err(error) = sd_notify::notify(states) {
         failed(&error);
     }

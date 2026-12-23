@@ -244,6 +244,14 @@ fn data(output: &Output) -> Value {
     envelope["data"].take()
 }
 
+/// Puts a pipe in place of the configuration, so that whoever reads it waits for [`feed`].
+fn hold_config(host: &Host) -> PathBuf {
+    let path = host.path("etc/dns-manager/config.toml");
+    fs::remove_file(&path).unwrap();
+    output_of("mkfifo", &["-m", "666", path.to_str().unwrap()]);
+    path
+}
+
 /// Checks a failure of a `--json` command, on both outputs.
 fn assert_failure(output: &Output, exit: i32, code: &str) -> Value {
     assert_eq!(output.status.code(), Some(exit), "{output:?}");
@@ -536,4 +544,83 @@ fn what_cannot_be_used_is_reported_and_left_alone() {
     let files = fs::read_dir(state.parent().unwrap()).unwrap();
     assert_eq!(files.count(), 1);
     assert!(!host.socket().exists());
+}
+
+#[test]
+fn a_hangup_during_startup_becomes_a_reload() {
+    let host = Host::standard();
+    let path = hold_config(&host);
+    let daemon = host.start_with(&[]);
+    // Returns once the daemon has opened the other end.
+    let mut pipe = fs::File::options().write(true).open(&path).unwrap();
+    daemon.signal(Signal::HUP);
+    fs::remove_file(&path).unwrap();
+    host.configure(&format!(
+        "{}[[zones]]\nname = \"new.test\"\n",
+        config("root")
+    ));
+    pipe.write_all(config("root").as_bytes()).unwrap();
+    drop(pipe);
+
+    daemon.wait_for("READY=1");
+    daemon.wait_for("RELOADING=1");
+    daemon.wait_for("READY=1");
+    let status = data(&host.as_user(&["status", "--json"]));
+    assert_eq!(status["zones"][1]["name"], "new.test");
+}
+
+#[test]
+fn a_reload_that_ends_during_the_stop_does_not_look_like_a_start() {
+    let host = Host::new(&config(&user_group()));
+    let daemon = host.start();
+    daemon.wait_for("STATUS=degraded");
+    let path = hold_config(&host);
+    let mut reload = host.command(&["reload"]);
+    let reload = reload.stderr(Stdio::piped()).spawn().unwrap();
+    let mut pipe = fs::File::options().write(true).open(&path).unwrap();
+    daemon.wait_for("RELOADING=1");
+    daemon.signal(Signal::TERM);
+    daemon.wait_for("STOPPING=1");
+    pipe.write_all(config("root").as_bytes()).unwrap();
+    drop(pipe);
+
+    let output = reload.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(6), "{output:?}");
+    assert!(stderr(&output).contains("the daemon is stopping"));
+    let late = daemon.notifications.try_clone().unwrap();
+    assert_eq!(daemon.wait().0, Some(0));
+    late.set_nonblocking(true).unwrap();
+    assert!(late.recv(&mut [0; 64]).is_err());
+}
+
+#[test]
+fn idle_connections_of_a_user_are_limited_but_not_those_of_root() {
+    let host = Host::standard();
+    let _daemon = host.start();
+    let idle: Vec<_> = (0..16)
+        .map(|_| UnixStream::connect(host.socket()).unwrap())
+        .collect();
+    let output = host.cli(&["status", "--json"]);
+    if is_root() {
+        data(&output);
+    } else {
+        assert_failure(&output, 6, "daemon-unreachable");
+    }
+    drop(idle);
+}
+
+#[test]
+fn only_the_owner_of_the_state_may_run_the_daemon() {
+    let host = Host::standard();
+    let state = host.path("var/lib/dns-manager");
+    if is_root() {
+        output_of("chown", &[NOBODY, state.to_str().unwrap()]);
+    } else {
+        fs::remove_dir(&state).unwrap();
+        std::os::unix::fs::symlink("/usr", &state).unwrap();
+    }
+    let output = host.cli(&["daemon"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(stderr(&output).contains("hint: start it with `sudo systemctl start dns-manager`"));
+    assert!(!host.path("run/dns-manager/daemon.lock").exists());
 }

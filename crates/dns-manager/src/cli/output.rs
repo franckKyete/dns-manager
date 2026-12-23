@@ -1,6 +1,7 @@
 //! Results on stdout, diagnostics on stderr.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -18,25 +19,32 @@ pub fn result(line: &str) -> ExitCode {
     }
 }
 
+/// Prints a JSON envelope on one line.
+///
+/// JSON allows a few characters in strings that can still control a terminal.
+pub fn json(envelope: &str) -> ExitCode {
+    result(&escape_json(envelope.trim_end()))
+}
+
 /// Prints an answer of the daemon: as it is for `--json`, or else as `describe` puts it.
 ///
 /// With `--json`, failures are an envelope on stdout as well, wherever they come from.
 pub fn reply<T: DeserializeOwned>(
-    json: bool,
+    as_json: bool,
     reply: Result<Reply>,
     describe: impl FnOnce(&T) -> String,
 ) -> ExitCode {
     let outcome = match reply {
-        Ok(reply) if json => {
-            let printed = result(reply.body.trim_end());
+        Ok(reply) if as_json => {
+            let printed = json(&reply.body);
             reply.data::<IgnoredAny>().map(|_| printed)
         }
         Ok(reply) => reply
             .data()
             .map(|data| result(&printable(&describe(&data)))),
         Err(error) => {
-            if json {
-                let _ = result(&api::failure(&error));
+            if as_json {
+                let _ = json(&api::failure(&error));
             }
             Err(error)
         }
@@ -82,6 +90,19 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     escaped.into()
 }
 
+/// Escapes DEL and the C1 controls, which can only be inside strings.
+fn escape_json(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, '\u{7f}'..='\u{9f}') {
+            let _ = write!(escaped, "\\u{:04x}", u32::from(character));
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 /// Reports a command that a later ticket delivers.
 pub fn not_implemented(command: &str) -> ExitCode {
     // Nothing useful can be done if stderr itself is gone.
@@ -95,6 +116,16 @@ pub fn not_implemented(command: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_cannot_control_the_terminal_and_keeps_its_meaning() {
+        let text = "{\"a\":\"\u{7f}\u{9b}31m é\"}";
+        let escaped = escape_json(text);
+        assert_eq!(escaped, r#"{"a":"\u007f\u009b31m é"}"#);
+        let [before, after] =
+            [text, &escaped].map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap());
+        assert_eq!(before, after);
+    }
 
     #[test]
     fn text_cannot_control_the_terminal() {

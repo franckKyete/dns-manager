@@ -137,7 +137,7 @@ fn interrupted(error: &dyn std::fmt::Display) -> DaemonError {
         ErrorCode::DaemonUnreachable,
         format!("the daemon ended the connection without an answer: {error}"),
     )
-    .with_hint("it may be restarting, so try again")
+    .with_hint("it may be restarting, or you have too many connections open: try again")
 }
 
 fn incompatible(problem: &str) -> DaemonError {

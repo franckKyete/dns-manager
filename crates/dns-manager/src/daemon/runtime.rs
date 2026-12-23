@@ -1,5 +1,7 @@
 //! Startup, main loop, and shutdown.
 
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,32 +33,59 @@ const WORKERS: usize = 2;
 
 /// Runs the daemon until it is told to stop.
 pub fn run(paths: Paths) -> Result<()> {
-    let config = config::load(&paths.config_file).map_err(|error| {
-        DaemonError::from(error).with_hint(format!("correct {}", paths.config_file.display()))
-    })?;
     // Set before any other thread exists. It keeps the new control socket closed to others until
     // its owner and mode are right; files that others may read set their mode themselves.
     rustix::process::umask(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .build()
+        .map_err(|error| DaemonError::io("cannot start the async runtime", &error))?;
+    let result = runtime.block_on(start(paths));
+    // Whatever is still stuck in the kernel must not keep the process alive.
+    runtime.shutdown_background();
+    result
+}
+
+async fn start(paths: Paths) -> Result<()> {
+    // First of all. A hangup would end the process, and systemd takes that for a clean exit, after
+    // which it does not start the daemon again. A signal that comes early is acted on later.
+    let signals = Signals::install()?;
+    let config = config::load(&paths.config_file).map_err(|error| {
+        DaemonError::from(error).with_hint(format!("correct {}", paths.config_file.display()))
+    })?;
     let log = logging::init(config.daemon.log_level).map_err(|error| {
         DaemonError::new(
             ErrorCode::Internal,
             format!("cannot start logging: {error}"),
         )
     })?;
+    require_owner(&paths.state_dir)?;
     let _lock = InstanceLock::acquire(&paths.lock_file)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKERS)
-        .enable_all()
-        .build()
-        .map_err(|error| DaemonError::io("cannot start the async runtime", &error))?;
-    let result = runtime.block_on(serve(paths, config, &log));
-    // Whatever is still stuck in the kernel must not keep the process alive.
-    runtime.shutdown_background();
-    result
+    serve(paths, config, signals, &log).await
 }
 
-async fn serve(paths: Paths, config: Config, log: &LogHandle) -> Result<()> {
-    let mut signals = Signals::install()?;
+/// Any other user, root included, would leave files behind that the real daemon cannot use.
+fn require_owner(state_dir: &Path) -> Result<()> {
+    let owner = std::fs::metadata(state_dir)
+        .map_err(|error| {
+            DaemonError::io(format_args!("cannot use {}", state_dir.display()), &error)
+        })?
+        .uid();
+    if rustix::process::geteuid().as_raw() == owner {
+        return Ok(());
+    }
+    Err(DaemonError::new(
+        ErrorCode::Forbidden,
+        format!(
+            "the daemon has to run as the user who owns {} (uid {owner})",
+            state_dir.display()
+        ),
+    )
+    .with_hint("start it with `sudo systemctl start dns-manager`"))
+}
+
+async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHandle) -> Result<()> {
     let store = StateStore::new(&paths.state_dir);
     let loaded = store.load(&host_name()).map_err(unusable_state)?;
     let socket = ControlSocket::bind(&paths.control_socket, &config.access.socket_group).await?;

@@ -40,7 +40,7 @@ fn json(reply: Result<Reply>) -> ExitCode {
         daemon_error,
     };
     match api::success(&versions) {
-        Ok(envelope) => output::result(&envelope),
+        Ok(envelope) => output::json(&envelope),
         Err(error) => output::failure(&error),
     }
 }

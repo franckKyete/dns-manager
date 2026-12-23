@@ -1,11 +1,13 @@
 //! The control server on the local Unix socket.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::Extension;
@@ -28,7 +30,7 @@ use hyper_util::service::TowerToHyperService;
 use serde::Serialize;
 use tokio::net::unix::UCred;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -40,7 +42,10 @@ use crate::api::{self, VersionReport};
 const SOCKET_MODE: u32 = 0o660;
 /// Of a request body, and also of the request line with all headers.
 const MAX_REQUEST: usize = 64 * 1024;
+/// Of all users but root together, and of root on its own.
 const MAX_CONNECTIONS: usize = 64;
+/// Of one user who is not root.
+const MAX_CONNECTIONS_PER_USER: usize = 16;
 /// How long a client may take to send the headers, and then the body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection carries one request, and takes a slot from others for no longer than this.
@@ -90,20 +95,27 @@ impl ControlSocket {
 
     /// Answers requests until `stop`, then lets those in progress end, within a limit.
     pub async fn serve(self, router: Router, stop: CancellationToken) {
-        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let slots = Slots::default();
         let connections = TaskTracker::new();
         loop {
-            let accepted = async {
-                let slot = slots.clone().acquire_owned().await;
-                (slot, self.listener.accept().await)
-            };
-            let (slot, accepted) = tokio::select! {
+            let accepted = tokio::select! {
                 () = stop.cancelled() => break,
-                accepted = accepted => accepted,
+                accepted = self.listener.accept() => accepted,
             };
             match accepted {
                 Ok((stream, _)) => {
-                    let connection = serve_connection(stream, router.clone(), stop.clone());
+                    let caller = match stream.peer_cred() {
+                        Ok(caller) => caller,
+                        Err(error) => {
+                            tracing::warn!(%error, "cannot identify a caller");
+                            continue;
+                        }
+                    };
+                    let Some(slot) = slots.take(caller.uid()) else {
+                        tracing::debug!(uid = caller.uid(), "too many connections");
+                        continue;
+                    };
+                    let connection = serve_connection(stream, caller, router.clone(), stop.clone());
                     connections.spawn(async move {
                         connection.await;
                         drop(slot);
@@ -160,14 +172,60 @@ async fn hand_to_group(socket: &Path, group: &str) -> std::result::Result<(), St
     Ok(())
 }
 
-async fn serve_connection(stream: UnixStream, router: Router, stop: CancellationToken) {
-    let caller = match stream.peer_cred() {
-        Ok(caller) => caller,
-        Err(error) => {
-            tracing::warn!(%error, "cannot identify a caller");
-            return;
+/// The open connections by user. A user, or several, cannot keep root out by holding them.
+#[derive(Debug, Clone, Default)]
+struct Slots(Arc<Mutex<HashMap<u32, usize>>>);
+
+/// Room for one connection, until it is dropped.
+#[derive(Debug)]
+struct Slot {
+    slots: Slots,
+    uid: u32,
+}
+
+impl Slots {
+    fn take(&self, uid: u32) -> Option<Slot> {
+        let mut open = self.open();
+        let own = open.get(&uid).copied().unwrap_or_default();
+        let has_room = if uid == 0 {
+            own < MAX_CONNECTIONS
+        } else {
+            let others = open.iter().filter(|(uid, _)| **uid != 0);
+            own < MAX_CONNECTIONS_PER_USER
+                && others.map(|(_, count)| count).sum::<usize>() < MAX_CONNECTIONS
+        };
+        has_room.then(|| {
+            open.insert(uid, own + 1);
+            Slot {
+                slots: self.clone(),
+                uid,
+            }
+        })
+    }
+
+    fn open(&self) -> MutexGuard<'_, HashMap<u32, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.slots.open();
+        if let Entry::Occupied(mut count) = open.entry(self.uid) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
         }
-    };
+    }
+}
+
+async fn serve_connection(
+    stream: UnixStream,
+    caller: UCred,
+    router: Router,
+    stop: CancellationToken,
+) {
     let router = TowerToHyperService::new(router.layer(Extension(caller)));
     let has_request = AtomicBool::new(false);
     let service = service_fn(|request| {
@@ -343,6 +401,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn nobody_can_keep_root_or_one_other_user_out() {
+        let slots = Slots::default();
+        let take_all = |uid| std::iter::from_fn(|| slots.take(uid)).take(100).collect();
+        let mut held: Vec<Vec<Slot>> = (1..=3).map(take_all).collect();
+        assert!(held.iter().all(|slots| slots.len() == 16));
+        assert!(slots.take(4).is_some());
+        held.extend((4..=5).map(take_all));
+        assert_eq!(held[3].len(), 16);
+        assert!(held[4].is_empty(), "64 in total");
+        assert_eq!(take_all(0).len(), 64);
+
+        held.remove(0);
+        assert_eq!(take_all(5).len(), 16);
+        drop(held);
+        assert!(slots.open().is_empty());
+    }
+
     #[tokio::test]
     async fn a_panic_is_answered_like_any_other_failure() {
         let group = std::process::Command::new("id").arg("-gn").output();
@@ -354,7 +430,8 @@ mod tests {
 
         let (mut client, server) = UnixStream::pair().unwrap();
         let stop = CancellationToken::new();
-        let connection = tokio::spawn(serve_connection(server, router, stop));
+        let caller = server.peer_cred().unwrap();
+        let connection = tokio::spawn(serve_connection(server, caller, router, stop));
         client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).await.unwrap();
