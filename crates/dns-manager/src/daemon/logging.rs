@@ -9,33 +9,30 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 
 use dns_manager_core::config::LogLevel;
-use tracing::{Event, Level, Subscriber, level_filters::LevelFilter};
-use tracing_subscriber::filter::Targets;
+use tracing::subscriber::Interest;
+use tracing::{Event, Level, Metadata, Subscriber, level_filters::LevelFilter};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, FormattedFields};
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::{SubscriberInitExt, TryInitError};
 use tracing_subscriber::{Registry, fmt as fmt_layer, reload};
 
 /// Changes the level of the running daemon.
 #[derive(Debug, Clone)]
-pub struct LogHandle(reload::Handle<Targets, Registry>);
+pub struct LogHandle(reload::Handle<Filter, Registry>);
 
 impl LogHandle {
     /// Takes effect for the next record. Fails only if logging has been torn down.
     pub fn set_level(&self, level: LogLevel) -> Result<(), reload::Error> {
-        self.0.reload(filter(level))
+        self.0.reload(Filter::new(level))
     }
 }
 
 /// Installs the global logger. Fails if one is already installed.
 pub fn init(level: LogLevel) -> Result<LogHandle, TryInitError> {
-    // Records of the `log` crate are capped for good at the level in force during installation.
-    // `warn` is the most that `filter` ever lets dependencies log.
-    let (filter_layer, handle) = reload::Layer::new(filter(LogLevel::Warn));
-    let handle = LogHandle(handle);
+    let (filter, handle) = reload::Layer::new(Filter::new(level));
     let output = fmt_layer::layer()
         .with_writer(io::stderr)
         .with_ansi(false)
@@ -43,28 +40,55 @@ pub fn init(level: LogLevel) -> Result<LogHandle, TryInitError> {
             journal: stderr_is_journal(),
         });
     tracing_subscriber::registry()
-        .with(filter_layer)
+        .with(filter)
         .with(output)
         .try_init()?;
-    // The subscriber was installed a moment ago and lives until the process ends.
-    let _ = handle.set_level(level);
-    Ok(handle)
+    Ok(LogHandle(handle))
 }
 
-/// Applies `level` to dns-manager. Dependencies log warnings and errors at most, because their
-/// lower levels describe internals such as every D-Bus message.
-fn filter(level: LogLevel) -> Targets {
-    let level = match level {
-        LogLevel::Error => LevelFilter::ERROR,
-        LogLevel::Warn => LevelFilter::WARN,
-        LogLevel::Info => LevelFilter::INFO,
-        LogLevel::Debug => LevelFilter::DEBUG,
-        LogLevel::Trace => LevelFilter::TRACE,
-    };
-    // Targets match by prefix, so this covers `dns_manager_core` too.
-    Targets::new()
-        .with_default(level.min(LevelFilter::WARN))
-        .with_target("dns_manager", level)
+/// Which records and spans exist at the configured level.
+#[derive(Debug, Clone, Copy)]
+struct Filter {
+    level: LevelFilter,
+}
+
+impl Filter {
+    fn new(level: LogLevel) -> Self {
+        let level = match level {
+            LogLevel::Error => LevelFilter::ERROR,
+            LogLevel::Warn => LevelFilter::WARN,
+            LogLevel::Info => LevelFilter::INFO,
+            LogLevel::Debug => LevelFilter::DEBUG,
+            LogLevel::Trace => LevelFilter::TRACE,
+        };
+        Self { level }
+    }
+
+    fn allows(&self, metadata: &Metadata<'_>) -> bool {
+        // The prefix covers `dns_manager_core` too.
+        if metadata.target().starts_with("dns_manager") {
+            // Spans print nothing by themselves. Without them, an error would lose the fields that
+            // say what it is about.
+            metadata.is_span() || *metadata.level() <= self.level
+        } else {
+            // The lower levels of dependencies describe internals such as every D-Bus message.
+            *metadata.level() <= self.level.min(LevelFilter::WARN)
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Filter {
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
+        if self.allows(metadata) {
+            Interest::always()
+        } else {
+            Interest::never()
+        }
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, S>) -> bool {
+        self.allows(metadata)
+    }
 }
 
 /// Whether stderr is the journal stream that systemd announces in `JOURNAL_STREAM`.
@@ -193,7 +217,12 @@ mod tests {
         handle.set_level(LogLevel::Error).unwrap();
         warn!("hidden");
         warn!(target: "zbus", "hidden");
+        let _span = info_span!("apply", subsystem = "dns").entered();
+        let _dependency = info_span!(target: "zbus", "call", serial = 7).entered();
         error!("last");
+
+        handle.set_level(LogLevel::Warn).unwrap();
+        info_span!("verify", zone = "myapp.test").in_scope(|| warn!("in zone"));
     }
 
     /// The child's stderr, after checking that it logged nothing to stdout.
@@ -244,7 +273,8 @@ mod tests {
             "<3>dns_manager_core::events::bus: apply failed \
              subsystem=dns revision=3 code=apply-failed error=bad option"
                 .into(),
-            format!("<3>{target}: last"),
+            format!("<3>{target}: last subsystem=\"dns\""),
+            format!("<4>{target}: in zone zone=\"myapp.test\" subsystem=\"dns\""),
         ];
         let stderr = run_child(true);
         assert_eq!(stderr.lines().collect::<Vec<_>>(), expected);
@@ -253,7 +283,7 @@ mod tests {
     #[test]
     fn other_outputs_get_the_time_and_the_level() {
         let stderr = run_child(false);
-        assert_eq!(stderr.lines().count(), 8);
+        assert_eq!(stderr.lines().count(), 9);
         for line in stderr.lines() {
             let (time, rest) = line.split_once(' ').unwrap();
             assert!(time.starts_with("20") && time.ends_with('Z'), "{line}");

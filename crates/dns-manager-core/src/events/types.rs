@@ -1,7 +1,7 @@
 //! Event vocabulary.
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -38,8 +38,8 @@ impl fmt::Display for SubsystemId {
 pub enum Event {
     AddressChanged {
         /// `None` on the first selection of a new node.
-        old: Option<IpAddr>,
-        new: IpAddr,
+        old: Option<Ipv4Addr>,
+        new: Ipv4Addr,
         /// Why `new` was selected.
         reason: String,
     },

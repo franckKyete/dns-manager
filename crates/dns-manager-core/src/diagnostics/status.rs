@@ -2,8 +2,11 @@
 //!
 //! The Reconciler owns the only [`StatusPublisher`]. Everyone else holds a `watch::Receiver` and
 //! reads the latest immutable [`StatusSnapshot`], so no request handler waits for the writer.
+//!
+//! The CLI may be older or newer than the daemon it asks. Unknown enum values therefore parse as
+//! `Unknown`, and fields that a different version may lack have defaults.
 
-use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,10 +24,14 @@ use crate::events::SubsystemId;
 pub struct StatusSnapshot {
     pub daemon: DaemonStatus,
     pub node: NodeStatus,
+    #[serde(default)]
     pub zones: Vec<ZoneStatus>,
+    #[serde(default)]
     pub subsystems: Subsystems,
+    #[serde(default)]
     pub routes: RouteCounts,
     /// Ordered by id, at most one per id.
+    #[serde(default)]
     pub warnings: Vec<Warning>,
 }
 
@@ -55,6 +62,9 @@ pub enum DaemonState {
     Reconciling,
     /// Something needs attention; at least one warning says what.
     Degraded,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +72,7 @@ pub struct NodeStatus {
     pub id: Uuid,
     pub name: String,
     /// `None` until the first selection.
-    pub advertised_address: Option<IpAddr>,
+    pub advertised_address: Option<Ipv4Addr>,
     /// Why this address was selected.
     pub reason: Option<String>,
     /// Why the address is not usable from the LAN, if it is not.
@@ -72,7 +82,7 @@ pub struct NodeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoneStatus {
     pub name: Hostname,
-    pub advertised_address: Option<IpAddr>,
+    pub advertised_address: Option<Ipv4Addr>,
     pub dns: ZoneDnsState,
 }
 
@@ -86,9 +96,13 @@ pub enum ZoneDnsState {
     Pending,
     /// The last apply failed, or dnsmasq is not active.
     Failed,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Subsystems {
     pub dns: SubsystemStatus,
 }
@@ -106,6 +120,7 @@ impl Subsystems {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SubsystemStatus {
     /// The last revision applied successfully. A failed apply does not change it.
     pub applied_revision: Option<u64>,
@@ -145,10 +160,14 @@ pub enum ApplyResult {
     Failed,
     /// Failed, and the previous configuration is live again.
     RolledBack,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Number of routes in each state. All zero until routes can be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RouteCounts {
     pub pending: u64,
     pub healthy: u64,
@@ -167,8 +186,10 @@ pub struct Warning {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WarningId {
-    /// Derived: only loopback is advertised.
+    /// Derived: other devices cannot use the Advertised Address.
     NoLanAddress,
+    /// Derived: the configured interface could not be used as asked, but a LAN address is served.
+    ConfiguredInterfaceUnusable,
     /// Derived: the last apply of a subsystem failed.
     ApplyFailed,
     /// Derived: the unit of a subsystem is not active.
@@ -181,6 +202,9 @@ pub enum WarningId {
     ConfigReloadFailed,
     /// Raised by the owner: the state file was unusable at startup.
     StateRecovered,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
 }
 
 impl WarningId {
@@ -189,9 +213,44 @@ impl WarningId {
             Self::NoLanAddress | Self::ApplyFailed | Self::UnitNotActive | Self::StateRecovered => {
                 true
             }
-            Self::RevisionBehind | Self::AddressChangedRecently | Self::ConfigReloadFailed => false,
+            Self::ConfiguredInterfaceUnusable
+            | Self::RevisionBehind
+            | Self::AddressChangedRecently
+            | Self::ConfigReloadFailed
+            | Self::Unknown => false,
         }
     }
+}
+
+/// A warning that only the owner can know about, because no recorded fact implies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerWarning {
+    AddressChangedRecently,
+    ConfigReloadFailed,
+    StateRecovered,
+}
+
+impl From<OwnerWarning> for WarningId {
+    fn from(warning: OwnerWarning) -> Self {
+        match warning {
+            OwnerWarning::AddressChangedRecently => Self::AddressChangedRecently,
+            OwnerWarning::ConfigReloadFailed => Self::ConfigReloadFailed,
+            OwnerWarning::StateRecovered => Self::StateRecovered,
+        }
+    }
+}
+
+/// The outcome of an address selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressFacts {
+    pub address: Ipv4Addr,
+    /// Why this address was selected.
+    pub reason: String,
+    /// Set exactly when other devices cannot use the address. Degrades the daemon.
+    pub degraded: Option<String>,
+    /// Set when the configured interface could not be used as asked while a LAN address is still
+    /// served. Does not degrade the daemon.
+    pub notice: Option<String>,
 }
 
 /// The write side of the read-model. It has one owner and cannot be cloned.
@@ -220,6 +279,7 @@ impl StatusPublisher {
                 reason: None,
                 degraded_reason: None,
             },
+            address_notice: None,
             zones: Vec::new(),
             subsystems: Subsystems::default(),
             raised: Vec::new(),
@@ -256,6 +316,7 @@ pub struct StatusFacts {
     started_at: OffsetDateTime,
     revision: u64,
     node: NodeStatus,
+    address_notice: Option<String>,
     zones: Vec<Hostname>,
     subsystems: Subsystems,
     raised: Vec<Warning>,
@@ -269,16 +330,12 @@ impl StatusFacts {
         self.zones.sort();
     }
 
-    /// Records the selected Advertised Address. `degraded` says why the LAN cannot use it.
-    pub fn set_address(
-        &mut self,
-        address: IpAddr,
-        reason: impl Into<String>,
-        degraded: Option<String>,
-    ) {
-        self.node.advertised_address = Some(address);
-        self.node.reason = Some(reason.into());
-        self.node.degraded_reason = degraded;
+    /// Records the selected Advertised Address.
+    pub fn set_address(&mut self, facts: AddressFacts) {
+        self.node.advertised_address = Some(facts.address);
+        self.node.reason = Some(facts.reason);
+        self.node.degraded_reason = facts.degraded;
+        self.address_notice = facts.notice;
     }
 
     /// Records that `revision` is applied and verified.
@@ -311,18 +368,17 @@ impl StatusFacts {
         self.subsystems.get_mut(subsystem).unit_state = active_state;
     }
 
-    /// Lists a warning until [`clear`](Self::clear), replacing one with the same id.
-    ///
-    /// Only for the ids that [`WarningId`] documents as raised by the owner.
-    pub fn raise(&mut self, id: WarningId, message: impl Into<String>) {
-        self.clear(id);
+    /// Lists a warning until [`clear`](Self::clear), replacing an earlier message.
+    pub fn raise(&mut self, warning: OwnerWarning, message: impl Into<String>) {
+        self.clear(warning);
         self.raised.push(Warning {
-            id,
+            id: warning.into(),
             message: message.into(),
         });
     }
 
-    pub fn clear(&mut self, id: WarningId) {
+    pub fn clear(&mut self, warning: OwnerWarning) {
+        let id = WarningId::from(warning);
         self.raised.retain(|warning| warning.id != id);
     }
 
@@ -383,6 +439,9 @@ impl StatusFacts {
         if let Some(reason) = &self.node.degraded_reason {
             add(WarningId::NoLanAddress, reason.clone());
         }
+        if let Some(notice) = &self.address_notice {
+            add(WarningId::ConfiguredInterfaceUnusable, notice.clone());
+        }
         for (id, subsystem) in self.subsystems.iter() {
             if let Some(error) = &subsystem.last_error {
                 add(
@@ -432,7 +491,7 @@ mod tests {
         let mut publisher = publisher();
         publisher.update(|facts| {
             facts.set_desired(4, [zone("b.test"), zone("a.test")]);
-            facts.set_address(address(LAN), "configured override", None);
+            facts.set_address(selection(LAN));
             facts.set_unit_state(DNS, Some("active".into()));
             facts.record_applied(DNS, 4, "abc");
         });
@@ -443,8 +502,13 @@ mod tests {
         format!("app.{name}").parse().unwrap()
     }
 
-    fn address(text: &str) -> IpAddr {
-        text.parse().unwrap()
+    fn selection(address: &str) -> AddressFacts {
+        AddressFacts {
+            address: address.parse().unwrap(),
+            reason: "configured override".into(),
+            degraded: None,
+            notice: None,
+        }
     }
 
     fn latest(publisher: &StatusPublisher) -> Arc<StatusSnapshot> {
@@ -559,11 +623,23 @@ mod tests {
     #[test]
     fn each_problem_has_a_warning_and_the_matching_daemon_state() {
         type Record = fn(&mut StatusFacts);
-        let cases: [(WarningId, DaemonState, Record); 7] = [
+        let cases: [(WarningId, DaemonState, Record); 8] = [
             (WarningId::NoLanAddress, DaemonState::Degraded, |facts| {
-                let reason = "no LAN address".to_owned();
-                facts.set_address(address("127.0.0.1"), "loopback", Some(reason));
+                facts.set_address(AddressFacts {
+                    degraded: Some("no LAN address".into()),
+                    ..selection("127.0.0.1")
+                });
             }),
+            (
+                WarningId::ConfiguredInterfaceUnusable,
+                DaemonState::Ready,
+                |facts| {
+                    facts.set_address(AddressFacts {
+                        notice: Some("eth9 does not exist".into()),
+                        ..selection(LAN)
+                    });
+                },
+            ),
             (WarningId::ApplyFailed, DaemonState::Degraded, |facts| {
                 facts.record_failed(DNS, error(), true);
             }),
@@ -574,13 +650,13 @@ mod tests {
                 f.set_desired(5, []);
             }),
             (WarningId::AddressChangedRecently, DaemonState::Ready, |f| {
-                f.raise(WarningId::AddressChangedRecently, "changed");
+                f.raise(OwnerWarning::AddressChangedRecently, "changed");
             }),
             (WarningId::ConfigReloadFailed, DaemonState::Ready, |facts| {
-                facts.raise(WarningId::ConfigReloadFailed, "invalid");
+                facts.raise(OwnerWarning::ConfigReloadFailed, "invalid");
             }),
             (WarningId::StateRecovered, DaemonState::Degraded, |facts| {
-                facts.raise(WarningId::StateRecovered, "loaded a backup");
+                facts.raise(OwnerWarning::StateRecovered, "loaded a backup");
             }),
         ];
         for (id, state, record) in cases {
@@ -590,6 +666,70 @@ mod tests {
             assert_eq!(warning_ids(&snapshot), [id]);
             assert_eq!(snapshot.daemon.state, state, "{id:?}");
         }
+    }
+
+    #[test]
+    fn address_warnings_carry_their_text_and_end_with_the_next_selection() {
+        let mut publisher = ready();
+        publisher.update(|facts| {
+            facts.set_address(AddressFacts {
+                degraded: Some("eth9 only has a loopback address".into()),
+                notice: Some("eth9 has no carrier".into()),
+                ..selection("127.0.0.1")
+            });
+        });
+        assert_eq!(
+            serde_json::to_value(&latest(&publisher).warnings).unwrap(),
+            json!([
+                { "id": "no-lan-address", "message": "eth9 only has a loopback address" },
+                { "id": "configured-interface-unusable", "message": "eth9 has no carrier" },
+            ])
+        );
+
+        publisher.update(|facts| facts.set_address(selection(LAN)));
+        assert_eq!(latest(&publisher).warnings, []);
+    }
+
+    #[test]
+    fn a_snapshot_from_a_newer_daemon_still_parses() {
+        let mut json = serde_json::to_value(&*latest(&ready())).unwrap();
+        json["new_section"] = json!({ "a": 1 });
+        json["daemon"]["state"] = json!("hibernating");
+        json["zones"][0]["dns"] = json!("shadowed");
+        json["subsystems"]["proxy"] = json!({ "applied_revision": 4 });
+        json["subsystems"]["dns"]["last_result"] = json!("skipped");
+        json["subsystems"]["dns"]["last_error"] = json!({ "code": "new", "message": "text" });
+        json["routes"]["paused"] = json!(1);
+        json["warnings"] = json!([{ "id": "clock-skew", "message": "the clock is wrong" }]);
+
+        let snapshot: StatusSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(snapshot.daemon.state, DaemonState::Unknown);
+        assert_eq!(snapshot.zones[0].dns, ZoneDnsState::Unknown);
+        assert_eq!(snapshot.zones[1].dns, ZoneDnsState::Applied);
+        let dns = snapshot.subsystems.dns;
+        assert_eq!(dns.last_result, Some(ApplyResult::Unknown));
+        assert_eq!(dns.last_error.unwrap().code, ErrorCode::Unknown);
+        assert_eq!(snapshot.warnings[0].id, WarningId::Unknown);
+        assert_eq!(snapshot.warnings[0].message, "the clock is wrong");
+    }
+
+    #[test]
+    fn a_snapshot_from_an_older_daemon_still_parses() {
+        let current = latest(&ready());
+        let mut json = serde_json::to_value(&*current).unwrap();
+        json["subsystems"] = json!({ "dns": { "applied_revision": 4 } });
+        json["routes"] = json!({ "pending": 2 });
+        let snapshot: StatusSnapshot = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(snapshot.subsystems.dns.applied_revision, Some(4));
+        assert_eq!(snapshot.routes.pending, 2);
+
+        for section in ["zones", "subsystems", "routes", "warnings"] {
+            json.as_object_mut().unwrap().remove(section);
+        }
+        let snapshot: StatusSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(snapshot.daemon, current.daemon);
+        assert_eq!(snapshot.subsystems, Subsystems::default());
+        assert_eq!(snapshot.routes, RouteCounts::default());
     }
 
     #[test]
@@ -612,13 +752,13 @@ mod tests {
         });
         assert!(!reader.has_changed().unwrap());
 
-        publisher.update(|facts| facts.raise(WarningId::AddressChangedRecently, "changed"));
+        publisher.update(|facts| facts.raise(OwnerWarning::AddressChangedRecently, "changed"));
         assert!(reader.has_changed().unwrap());
         reader.mark_unchanged();
-        publisher.update(|facts| facts.raise(WarningId::AddressChangedRecently, "changed"));
+        publisher.update(|facts| facts.raise(OwnerWarning::AddressChangedRecently, "changed"));
         assert!(!reader.has_changed().unwrap());
 
-        publisher.update(|facts| facts.clear(WarningId::AddressChangedRecently));
+        publisher.update(|facts| facts.clear(OwnerWarning::AddressChangedRecently));
         assert!(reader.has_changed().unwrap());
         assert_eq!(reader.borrow_and_update().warnings, []);
     }
