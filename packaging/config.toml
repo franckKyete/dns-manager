@@ -7,7 +7,9 @@ log_level = "info"                   # error, warn, info, debug, trace
 [network]
 advertised_address = ""              # always advertise this IPv4 address
 advertised_interface = ""            # always advertise the address of this interface
-include_interfaces = []              # globs to use even if virtual or excluded
+# Only physical interfaces are used by default. Globs in `include_interfaces` add to them, even if
+# virtual or excluded: a bridge that carries your LAN address needs ["br0"].
+include_interfaces = []
 exclude_interfaces = ["docker*", "veth*", "br-*", "virbr*", "wg*", "tun*", "tailscale*", "zt*"]
 debounce_interval = "2s"             # at most 10s
 min_apply_interval = "5s"
