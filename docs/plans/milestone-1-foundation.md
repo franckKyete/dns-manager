@@ -467,6 +467,7 @@ enum Change {
     CreateFile { path, contents, owner, mode },
     EnableUnit { unit },
     StartUnit { unit },
+    RestartUnit { unit },   // dnsmasq already runs and has to read the new line
 }
 ```
 
@@ -475,9 +476,11 @@ enum Change {
 1. Back up every touched file once into `bootstrap/backups/<unix-ts>/<absolute-path>`, recording the original SHA-256.
 2. Write with the marker `# managed by dns-manager`; every managed line is removable by marker.
 3. Create `/etc/dnsmasq.d/dns-manager/` as `dns-manager:dns-manager 0755`.
-4. Append `conf-dir=/etc/dnsmasq.d/dns-manager,*.conf` if absent.
-5. Enable and start `dnsmasq.service` via the `UnitController`.
-6. Append a manifest entry per change.
+4. Create a first drop-in there if none exists, with `bind-dynamic` and `local-service`. Without `bind-dynamic` dnsmasq cannot start beside systemd-resolved, and the daemon has not rendered its own file yet.
+5. Append `conf-dir=/etc/dnsmasq.d/dns-manager,*.conf` with the marker on the same line if absent. `dnsmasq --test` checks the new file before it goes live.
+6. Enable and start (or restart) `dnsmasq.service` via the `UnitController`.
+
+The manifest holds an entry per change and is written before the first of them, so an interrupted run can be reversed or finished.
 
 **Manifest** (`bootstrap/manifest.json`, `version: 1`):
 
@@ -485,23 +488,27 @@ enum Change {
 {
   "version": 1,
   "created_at": "…",
+  "complete": true,
   "changes": [
     { "kind": "append-line", "path": "/etc/dnsmasq.conf",
       "marker": "# managed by dns-manager",
       "backup": "backups/1763…/etc/dnsmasq.conf",
       "sha256_before": "…", "sha256_after": "…" },
     { "kind": "ensure-dir", "path": "/etc/dnsmasq.d/dns-manager",
-      "owner": "dns-manager", "group": "dns-manager", "mode": "0755" },
-    { "kind": "unit-enable", "unit": "dnsmasq.service" }
+      "owner": "dns-manager", "mode": "0755" },
+    { "kind": "unit-enable", "unit": "dnsmasq.service" },
+    { "kind": "unit-start", "unit": "dnsmasq.service" }
   ]
 }
 ```
 
 Re-runs compare against the manifest and current hashes; drift is re-planned, the original backup is never overwritten, and already-correct state is skipped silently.
 
+Bootstrap and teardown run as root next to directories the daemon can write to. They never follow links there, use the record only if root alone can write to it, and accept no path or unit outside a fixed list.
+
 ### 11.2 Teardown
 
-`teardown [--dry-run] [--yes]` reverses the manifest in reverse order: stop/disable units it enabled, remove only marker-owned lines and files, restore backups, and leave everything else untouched. It never deletes `state.json` unless `--purge` is passed (reserved for M5).
+`teardown [--dry-run] [--yes]` reverses the manifest in reverse order: stop/disable units it enabled, remove only marker-owned lines and files, restore backups, and leave everything else untouched. It first stops `dns-manager.service`, which would write its files again. If the administrator edited a file since, only the marked lines are removed and the backup stays. It never deletes `state.json` unless `--purge` is passed (reserved for M5).
 
 ---
 
