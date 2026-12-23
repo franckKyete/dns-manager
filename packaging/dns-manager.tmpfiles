@@ -1,0 +1,3 @@
+# tmpfiles.d(5): directories whose contents other services read.
+d /etc/dnsmasq.d/dns-manager 0755 dns-manager dns-manager -
+d /var/lib/dns-manager/public 0755 dns-manager dns-manager -

@@ -45,7 +45,7 @@ Thus, the exact strings passed as `verb` depend on the D-Bus method invoked:
 | `RestartUnit(name, mode)` | `"restart"` | **Yes** (dnsmasq wildcard drop-in updates, Caddy fallback) |
 | `ReloadUnit(name, mode)` | `"reload"` | **Yes** (dnsmasq SIGHUP for host files, Caddy graceful reload) |
 | `ReloadOrRestartUnit(name, mode)` | `"reload-or-restart"` | **Yes** (generic convergence apply) |
-| `StartUnit(name, mode)` | `"start"` | **Yes** (starting inactive services during self-healing) |
+| `StartUnit(name, mode)` | `"start"` | **No** (`restart` also starts an inactive unit; see the note in 2.2) |
 | `StopUnit(name, mode)` | `"stop"` | **No** (stopped only during administrative teardown) |
 
 ### 1.2 Polkit Rules Hierarchy & Evaluation Order
@@ -74,6 +74,8 @@ Arch Linux's `polkit` package (currently version 127) uses the `duktape` embedda
 
 ### 2.2 JavaScript Rule Code
 
+> Corrected: `start` was removed, because since systemd 257 `StartTransientUnit` uses that verb and would let the daemon define a missing unit that runs as root.
+
 ```javascript
 // /usr/share/polkit-1/rules.d/50-dns-manager.rules
 // Package-managed authorization rules for dns-manager daemon
@@ -98,8 +100,7 @@ polkit.addRule(function(action, subject) {
             var isAllowedVerb = (
                 verb === "restart" ||
                 verb === "reload" ||
-                verb === "reload-or-restart" ||
-                verb === "start"
+                verb === "reload-or-restart"
             );
             
             if (isAllowedUnit && isAllowedVerb) {
