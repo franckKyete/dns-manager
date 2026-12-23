@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::dnsmasq_conf::{ConfigFile, Includes, config_files, neighbours, option};
+use super::dnsmasq_conf::{AdminConfig, ConfigFile, Includes, config_files, neighbours, option};
 use super::{Host, Target};
 use crate::config::{self, Config, Upstreams};
 use crate::diagnostics::port_owner::{self, PortHolder};
@@ -17,8 +17,6 @@ use crate::net::{NetworkSnapshot, candidates};
 use crate::paths::Paths;
 use crate::service::traits::UnitState;
 use crate::service::units;
-
-const RESOLVED: &str = "systemd-resolved.service";
 
 #[derive(Debug)]
 pub struct Inspection {
@@ -133,19 +131,18 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         ));
     }
 
-    let files = config_files(&host.paths);
+    let AdminConfig { files, unreadable } = config_files(&host.paths);
+    warnings.extend(unreadable);
     if config.dns.upstreams == Upstreams::Inherit
-        && let Some((file, line)) = find_option(&files, "no-resolv").next()
+        && let Some(problem) = no_resolv(&files)
     {
         warnings.push(format!(
-            "{}:{line} sets `no-resolv`, so dnsmasq ignores the inherited upstreams; remove it or \
-             list the servers in `dns.upstreams`",
-            file.display()
+            "{problem}; remove it or list the servers in `dns.upstreams`"
         ));
     }
 
     let mut unit_states = Vec::new();
-    for unit in [units::DNSMASQ, units::CADDY, RESOLVED] {
+    for unit in [units::DNSMASQ, units::CADDY, units::RESOLVED] {
         unit_states.push((unit, host.units.unit_state(unit).await));
     }
     let port_53 = port_owner::holders(&host.paths.host("/proc"), 53).unwrap_or_else(|error| {
@@ -179,6 +176,38 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
     })
 }
 
+/// How the administrator's dnsmasq configuration gets along with the drop-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsmasqSettings {
+    /// Whether dnsmasq reads the Managed Directory.
+    pub included: bool,
+    /// Settings that make dnsmasq reject the drop-in.
+    pub conflicts: Vec<Conflict>,
+    /// Says where `no-resolv` is set, which makes dnsmasq ignore inherited upstreams.
+    pub no_resolv: Option<String>,
+    /// Says which files could not be read, and why. They can hold anything of the above.
+    pub unreadable: Vec<String>,
+}
+
+/// Reads `/etc/dnsmasq.conf` and what it includes.
+pub fn dnsmasq_settings(paths: &Paths) -> DnsmasqSettings {
+    let AdminConfig { files, unreadable } = config_files(paths);
+    DnsmasqSettings {
+        included: files.iter().any(ConfigFile::includes_managed_dir),
+        conflicts: find_conflicts(&files),
+        no_resolv: no_resolv(&files),
+        unreadable,
+    }
+}
+
+fn no_resolv(files: &[ConfigFile]) -> Option<String> {
+    let (file, line) = find_option(files, "no-resolv").next()?;
+    Some(format!(
+        "{}:{line} sets `no-resolv`, so dnsmasq ignores the inherited upstreams",
+        file.display()
+    ))
+}
+
 /// The daemon's configuration, or the defaults with a warning if there is none that is valid.
 fn read_config(paths: &Paths, warnings: &mut Vec<String>) -> Config {
     config::load(&paths.config_file).unwrap_or_else(|error| {
@@ -191,7 +220,7 @@ fn read_config(paths: &Paths, warnings: &mut Vec<String>) -> Config {
 
 /// The packages the daemon works with, and whether they are installed.
 ///
-/// Reads the package database of pacman. Elsewhere, it looks for a program of each package.
+/// Reads the package database of pacman, and looks for a program of each package it does not list.
 pub fn packages(paths: &Paths) -> Vec<Package> {
     const PROGRAMS: [(&str, &str); 4] = [
         ("dnsmasq", "dnsmasq"),
@@ -214,13 +243,10 @@ pub fn packages(paths: &Paths) -> Vec<Package> {
                 let (package, version) = rest.rsplit_once('-')?;
                 (package == name).then(|| format!("{version}-{release}"))
             });
-            let installed = match &database {
-                Some(_) => version.is_some(),
-                None => has_program(paths, program),
-            };
             Package {
                 name,
-                installed,
+                // A package such as `dnsmasq-git` provides the program under another name.
+                installed: version.is_some() || has_program(paths, program),
                 version,
             }
         })
@@ -377,6 +403,12 @@ mod tests {
             ]
         );
         assert!(found[0].installed && !found[1].installed);
+
+        write(root.path(), "usr/bin/caddy", "");
+        let program = root.path().join("usr/bin/caddy");
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+        let caddy = packages(&Paths::with_root(root.path())).remove(1);
+        assert!(caddy.installed && caddy.version.is_none(), "caddy-security");
     }
 
     #[test]
@@ -441,7 +473,7 @@ mod tests {
         );
         let zone = "myapp.test".parse().unwrap();
         let paths = Paths::with_root(root.path());
-        let mentions = find_mentions(&paths, &config_files(&paths), &[&zone]);
+        let mentions = find_mentions(&paths, &config_files(&paths).files, &[&zone]);
         let found: Vec<_> = mentions
             .iter()
             .map(|m| (m.file.to_str().unwrap(), m.line, &*m.text))

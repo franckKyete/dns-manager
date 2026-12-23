@@ -10,7 +10,7 @@ pub const RELOAD: &str = "/v1/reload";
 pub const VERSION: &str = "/v1/version";
 
 /// What this daemon can do, for clients that have to work with several versions of it.
-pub const CAPABILITIES: &[&str] = &["reload", "status", "version"];
+pub const CAPABILITIES: &[&str] = &["doctor", "reload", "status", "version"];
 
 /// The payload of [`VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

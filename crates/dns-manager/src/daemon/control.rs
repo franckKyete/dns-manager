@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::access::{Access, LOOKUP_TIMEOUT, Role};
+use super::doctor::SharedDoctor;
 use super::reload::Reloader;
 use crate::api::{self, VersionReport};
 
@@ -265,6 +266,7 @@ async fn serve_connection(
 pub struct Api {
     pub access: Access,
     pub status: watch::Receiver<Arc<StatusSnapshot>>,
+    pub doctor: SharedDoctor,
     pub reloader: Reloader,
 }
 
@@ -285,9 +287,8 @@ async fn status(State(api): State<Api>) -> Response {
     respond(Ok(&*snapshot))
 }
 
-async fn doctor() -> Response {
-    let error = DaemonError::new(ErrorCode::Internal, "this daemon has no doctor yet");
-    refuse(StatusCode::NOT_IMPLEMENTED, &error)
+async fn doctor(State(api): State<Api>) -> Response {
+    respond(Ok(&*api.doctor.run().await))
 }
 
 async fn reload(State(api): State<Api>, Extension(caller): Extension<UCred>) -> Response {

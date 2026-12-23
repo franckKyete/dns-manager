@@ -103,16 +103,6 @@ fn escape_json(text: &str) -> String {
     escaped
 }
 
-/// Reports a command that a later ticket delivers.
-pub fn not_implemented(command: &str) -> ExitCode {
-    // Nothing useful can be done if stderr itself is gone.
-    let _ = writeln!(
-        io::stderr().lock(),
-        "dns-manager {command}: not implemented"
-    );
-    ExitCode::FAILURE
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

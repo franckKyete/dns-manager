@@ -154,6 +154,7 @@ sg dns-manager -c 'curl -s --unix-socket /run/dns-manager/control.sock http://lo
 What `doctor` says when something is broken, and the reload through systemd:
 
 ```sh
+sleep 10   # the reload above may still be at work
 sudo systemctl stop dnsmasq
 sudo dns-manager doctor; echo "exit $?"
 sudo systemctl start dnsmasq

@@ -9,6 +9,7 @@
 
 mod apply;
 mod control;
+mod doctor;
 mod host;
 mod lan;
 mod sandbox;
