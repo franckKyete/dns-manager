@@ -199,6 +199,21 @@ fn a_rejected_value_is_reported_under_its_key() {
 }
 
 #[test]
+fn oversized_values_are_rejected() {
+    let glob = "[!a]".repeat(17);
+    let message = rejection(&format!("network.include_interfaces = [\"{glob}\"]"));
+    assert!(
+        message.starts_with("network.include_interfaces[0]: "),
+        "{message}"
+    );
+
+    // 247 characters: a valid hostname, but `status.<zone>` would not be one.
+    let zone = format!("{}{}", "abcdefg.".repeat(30), "abcdefg");
+    let message = rejection(&format!("[[zones]]\nname = \"{zone}\""));
+    assert!(message.starts_with("zones[0].name: "), "{message}");
+}
+
+#[test]
 fn every_validation_problem_is_reported_at_once() {
     let message = rejection("dns.upstreams = []\nlifecycle.audit_interval = \"0s\"");
     assert_eq!(message.lines().count(), 2, "{message}");
