@@ -81,12 +81,15 @@ impl Subsystem for DnsManager {
         Ok(Artifact::new(drop_in.render()))
     }
 
-    async fn is_current(&self, artifact: &Artifact) -> Result<bool> {
+    async fn is_live(&self, artifact: &Artifact) -> Result<bool> {
         let artifact = artifact.clone();
-        let committed = self
-            .with_files(move |files| files.is_committed(artifact.contents()))
-            .await?;
-        Ok(committed && self.units.unit_state(units::DNSMASQ).await?.is_active())
+        self.with_files(move |files| files.is_live(artifact.contents()))
+            .await
+    }
+
+    async fn is_proven(&self) -> Result<bool> {
+        let proven = self.with_files(DropInFiles::is_proven).await?;
+        Ok(proven && self.units.unit_state(units::DNSMASQ).await?.is_active())
     }
 
     async fn validate(&self, artifact: &Artifact) -> Result<()> {

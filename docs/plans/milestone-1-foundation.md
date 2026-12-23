@@ -290,7 +290,8 @@ Tiers, in order (ADR-0004):
 /etc/dnsmasq.d/dns-manager/           0755 dns-manager:dns-manager
 ├── dns-manager.conf                  0644  (live, generated)
 ├── .prev/dns-manager.conf            0644  (last known good)
-└── .staging/dns-manager.conf.<id>    0644  (never matches *.conf)
+├── .staging/dns-manager.conf.<id>    0644  (never matches *.conf)
+└── .unproven                         (present while dnsmasq may not run with the live file)
 ```
 
 Bootstrap adds one line to `/etc/dnsmasq.conf`:
@@ -324,14 +325,14 @@ address=/myapp.test/192.168.1.42
 
 ### 7.3 Pipeline
 
-1. **Plan** — render the byte buffer from desired state; if the live file and `.prev/` both hold it, the unit is active, and step 7 succeeds, skip. The comparison is with the files, so drift is repaired, and an apply that was cut off is finished because `.prev/` still differs.
-2. **Render** — write to `.staging/dns-manager.conf.<id>`.
+1. **Plan** — render the byte buffer from desired state; if the live file and `.prev/` both hold it, `.unproven` is absent, the unit is active, and step 7 succeeds, skip. The comparison is with the files, so drift is repaired.
+2. **Render** — write to `.staging/dns-manager.conf.<id>`. If `.prev/` is still empty, copy the live file there.
 3. **Validate** — `dnsmasq --test --conf-file=<staged>`; non-zero exit aborts before any swap.
-4. **Swap** — rename the staged file over the live one. `.prev/` already holds the last known good file; only if it is empty, the live file is copied there first.
+4. **Swap** — create `.unproven`, then rename the staged file over the live one. `.prev/` already holds the last known good file.
 5. **Validate the whole config** — `dnsmasq --test` against `/etc/dnsmasq.conf`; failure rolls back before touching the service.
 6. **Apply** — `RestartUnit("dnsmasq.service", "replace")` with job tracking (wildcard address lines are not re-read on reload, so restart is required).
 7. **Verify** — for each zone, hickory query `probe.<zone>` against `127.0.0.1:53`: A equals the advertised address, AAAA is empty, TTL within tolerance.
-8. **Commit or roll back** — on success copy the live file to `.prev/` and record `applied.dns = { revision, artifact_hash, result }`; on failure restore `.prev/`, restart, re-verify, emit `rolled-back`, mark the subsystem failed.
+8. **Commit or roll back** — on success copy the live file to `.prev/`, remove `.unproven`, and record `applied.dns = { revision, artifact_hash, result }`; on failure restore `.prev/`, check the whole config, restart, re-verify, remove `.unproven`, emit `rolled-back`, mark the subsystem failed. The restart is left out only if this run did not touch the service, and when it started the service was up and the live file proven. An unfinished rollback keeps `.unproven`, so the next run applies again whatever the desired state is.
 
 Restart blips are expected to be sub-second; clients retry.
 
@@ -358,7 +359,8 @@ Restart blips are expected to be sub-second; clients retry.
 pub trait Subsystem: Send + Sync {
     fn id(&self) -> SubsystemId;
     async fn render(&self, desired: &DesiredState) -> Result<Artifact>;
-    async fn is_current(&self, artifact: &Artifact) -> Result<bool>;
+    async fn is_proven(&self) -> Result<bool>;
+    async fn is_live(&self, artifact: &Artifact) -> Result<bool>;
     async fn validate(&self, artifact: &Artifact) -> Result<()>;
     async fn swap(&self, artifact: &Artifact) -> Result<()>;
     async fn check_live(&self) -> Result<()>;
@@ -369,7 +371,7 @@ pub trait Subsystem: Send + Sync {
 }
 ```
 
-`pipeline::run` implements the sequence once, including "skip when current" and the rollback (`restore`, then `apply` and `verify` if the service was touched). It returns what happened; the reconciler records the revision and emits the events. The DNS manager is the first implementation; the proxy manager in M2 reuses it unchanged.
+`pipeline::run` implements the sequence once, including "skip when current" and the rollback (`restore`, then `check_live`, `apply`, and `verify` if the service was or may have been touched, then `commit`). It returns what happened; the reconciler records the revision and emits the events. The DNS manager is the first implementation; the proxy manager in M2 reuses it, and extends the rollback with the one unit restart that ADR-0007 §5 requires when the second reload also fails.
 
 ### 8.4 Audit
 

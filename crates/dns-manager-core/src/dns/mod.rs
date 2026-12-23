@@ -26,8 +26,9 @@ const DIR_MODE: u32 = 0o755;
 /// They share one filesystem, so a swap is a rename. dnsmasq includes only `*.conf` directly in
 /// the directory, so it sees the live file alone.
 ///
-/// The previous file changes only once a new one is verified. So while the two differ, the live
-/// file is unproven, for example because the daemon stopped in the middle of an apply.
+/// The previous file changes only once a new one is verified. From just before a swap until then, or
+/// until a rollback is verified, a marker file says that dnsmasq may run with something else than
+/// the live file. It outlives a crash of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropInFiles {
     dir: PathBuf,
@@ -52,75 +53,81 @@ impl DropInFiles {
 
     /// Writes a new generation next to the live file, durably, and returns its path.
     ///
-    /// Discards whatever an earlier run left staged. Also makes sure the directory of
-    /// [`previous`](Self::previous) exists.
+    /// Discards whatever an earlier run left staged. Also makes sure that there is a
+    /// [`previous`](Self::previous) file, before anything needs it: the first time that is a copy of
+    /// the live file, or an empty one, which means the same to dnsmasq as none.
     pub fn stage(&self, contents: &str) -> Result<PathBuf> {
         let staging = self.staging_dir();
         let staged = self.staged(contents);
         create_dir(&self.previous_dir())
             .and_then(|()| create_dir(&staging))
             .and_then(|()| clear(&staging))
+            .and_then(|()| self.keep_first())
             .and_then(|()| write_new(&staged, contents.as_bytes()))
             .map_err(|error| self.stage_error(&error))?;
         Ok(staged)
     }
 
-    /// Whether `contents` are both live and known to be good.
-    fn is_committed(&self, contents: &str) -> Result<bool> {
-        let holds = |path: &Path| -> Result<bool> {
-            let found = read(path).map_err(|error| failed("read", path, &error))?;
-            Ok(found.is_some_and(|found| found == contents.as_bytes()))
+    fn is_live(&self, contents: &str) -> Result<bool> {
+        let live = self.live();
+        let found = read(&live).map_err(|error| failed("read", &live, &error))?;
+        Ok(found.is_some_and(|found| found == contents.as_bytes()))
+    }
+
+    /// Whether the live file was verified, no apply or rollback was left unfinished since, and
+    /// nobody else changed the file.
+    fn is_proven(&self) -> Result<bool> {
+        let check = || -> io::Result<bool> {
+            let live = read(&self.live())?.unwrap_or_default();
+            Ok(!self.marker().try_exists()? && read(&self.previous())? == Some(live))
         };
-        Ok(holds(&self.live())? && holds(&self.previous())?)
+        check().map_err(|error| failed("inspect", &self.dir, &error))
     }
 
     /// Replaces the live file with the staged `contents`, durably. There is a complete live file at
     /// every moment.
     fn swap(&self, contents: &str) -> Result<()> {
         let live = self.live();
-        self.keep_first()
+        self.mark_unproven()
             .and_then(|()| fs::rename(self.staged(contents), &live))
             .and_then(|()| sync_dir(&self.dir))
             .map_err(|error| failed("replace", &live, &error))
     }
 
-    /// Without a previous file, the live one, such as the one from bootstrap, is all there is to
-    /// go back to.
     fn keep_first(&self) -> io::Result<()> {
         if read(&self.previous())?.is_some() {
             return Ok(());
         }
-        match read(&self.live())? {
-            Some(live) => self.replace_previous(&live),
-            None => Ok(()),
-        }
+        self.replace_previous(&read(&self.live())?.unwrap_or_default())
     }
 
-    /// Makes `contents` the file to go back to, durably.
+    /// The marker is on disk before the swap can be.
+    fn mark_unproven(&self) -> io::Result<()> {
+        File::create(self.marker())?;
+        sync_dir(&self.dir)
+    }
+
+    /// Makes `contents` the file to go back to, durably, and the live file a proven one.
     fn commit(&self, contents: &str) -> Result<()> {
         self.replace_previous(contents.as_bytes())
+            .and_then(|()| match fs::remove_file(self.marker()) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => sync_dir(&self.dir),
+            })
             .map_err(|error| failed("replace", &self.previous(), &error))
     }
 
-    /// Puts the previous file into place again, durably, and returns its contents. If there is
-    /// none, removes the live file.
+    /// Puts the previous file into place again, durably, and returns its contents. It stays unproven
+    /// until the next [`commit`](Self::commit).
     fn restore(&self) -> Result<String> {
+        let previous = self.previous();
+        let contents =
+            fs::read_to_string(&previous).map_err(|error| failed("read", &previous, &error))?;
         let live = self.live();
-        let previous = match fs::read_to_string(self.previous()) {
-            Ok(contents) => Some(contents),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(failed("read", &self.previous(), &error)),
-        };
-        match &previous {
-            Some(contents) => self.replace(&live, contents.as_bytes()),
-            None => match fs::remove_file(&live) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                _ => Ok(()),
-            },
-        }
-        .and_then(|()| sync_dir(&self.dir))
-        .map_err(|error| failed("restore", &live, &error))?;
-        Ok(previous.unwrap_or_default())
+        self.replace(&live, contents.as_bytes())
+            .and_then(|()| sync_dir(&self.dir))
+            .map_err(|error| failed("restore", &live, &error))?;
+        Ok(contents)
     }
 
     fn replace_previous(&self, contents: &[u8]) -> io::Result<()> {
@@ -141,6 +148,10 @@ impl DropInFiles {
     fn staged(&self, contents: &str) -> PathBuf {
         let hash = Artifact::new(contents).hash();
         self.staging_dir().join(format!("{FILE_NAME}.{hash}"))
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.dir.join(".unproven")
     }
 
     fn previous_dir(&self) -> PathBuf {

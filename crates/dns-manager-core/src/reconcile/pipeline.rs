@@ -57,8 +57,13 @@ pub trait Subsystem: Send + Sync {
     /// Equal states give equal artifacts.
     async fn render(&self, desired: &DesiredState) -> Result<Artifact>;
 
-    /// Whether `artifact` is live on disk, was committed, and its service is up.
-    async fn is_current(&self, artifact: &Artifact) -> Result<bool>;
+    /// Whether the service is up and known to use the live artifact, whatever that is. This is not
+    /// so before the first `commit`, or after a swap until the next one, even if the daemon
+    /// restarts in between.
+    async fn is_proven(&self) -> Result<bool>;
+
+    /// Whether the live artifact on disk is `artifact`.
+    async fn is_live(&self, artifact: &Artifact) -> Result<bool>;
 
     /// Stages `artifact` and checks it on its own. The live artifact stays as it is.
     async fn validate(&self, artifact: &Artifact) -> Result<()>;
@@ -75,11 +80,11 @@ pub trait Subsystem: Send + Sync {
     /// Checks that the service does what `artifact` says.
     async fn verify(&self, artifact: &Artifact) -> Result<()>;
 
-    /// Records the live `artifact` as the last known good one.
+    /// Records that the service uses the live `artifact`, which is now the last known good one.
     async fn commit(&self, artifact: &Artifact) -> Result<()>;
 
     /// Makes the last known good artifact the live one again, without telling the service, and
-    /// returns it. Without one, removes the live artifact and returns an empty one.
+    /// returns it. If there never was one, that is an empty artifact.
     async fn restore(&self) -> Result<Artifact>;
 }
 
@@ -104,10 +109,10 @@ pub struct Failure {
 pub enum Rollback {
     /// It failed before anything live was touched.
     NotNeeded,
-    /// The last known good artifact is live again. If the service had been touched, it was also
-    /// seen to use that artifact.
+    /// The last known good artifact is live again, and the service uses it.
     Done,
-    /// The service may be down, or may use either artifact.
+    /// The service may be down, or may use another artifact than the live one. The next run applies
+    /// again, whatever the desired state is then.
     Failed(DaemonError),
 }
 
@@ -130,7 +135,10 @@ pub async fn run(
         artifact_hash: artifact.hash(),
         changed,
     };
-    if subsystem.is_current(&artifact).await.map_err(untouched)? {
+    // Whether the service may use something else than the last known good artifact.
+    let mut in_doubt = !subsystem.is_proven().await.map_err(untouched)?;
+    if !in_doubt && subsystem.is_live(&artifact).await.map_err(untouched)? {
+        in_doubt = true;
         match subsystem.verify(&artifact).await {
             Ok(()) => return Ok(applied(false)),
             Err(error) => tracing::warn!(
@@ -142,11 +150,12 @@ pub async fn run(
     }
     subsystem.validate(&artifact).await.map_err(untouched)?;
 
-    let mut service_touched = false;
-    match install(subsystem, &artifact, &mut service_touched).await {
+    let mut applied_it = false;
+    match install(subsystem, &artifact, &mut applied_it).await {
         Ok(()) => Ok(applied(true)),
         Err(error) => {
-            let rollback = match roll_back(subsystem, &artifact, service_touched).await {
+            let failed = applied_it.then_some(&artifact);
+            let rollback = match roll_back(subsystem, failed, in_doubt).await {
                 Ok(()) => Rollback::Done,
                 Err(error) => Rollback::Failed(error),
             };
@@ -155,37 +164,36 @@ pub async fn run(
     }
 }
 
-async fn install(
-    subsystem: &dyn Subsystem,
-    artifact: &Artifact,
-    service_touched: &mut bool,
-) -> Result<()> {
+async fn install(subsystem: &dyn Subsystem, artifact: &Artifact, applied: &mut bool) -> Result<()> {
     subsystem.swap(artifact).await?;
     subsystem.check_live().await?;
-    *service_touched = true;
+    *applied = true;
     subsystem.apply().await?;
     subsystem.verify(artifact).await?;
     subsystem.commit(artifact).await
 }
 
+/// `failed` is the artifact that the service was made to use, if it came to that.
 async fn roll_back(
     subsystem: &dyn Subsystem,
-    failed: &Artifact,
-    service_touched: bool,
+    failed: Option<&Artifact>,
+    in_doubt: bool,
 ) -> Result<()> {
     let previous = subsystem.restore().await?;
-    if !service_touched {
-        return Ok(());
-    }
-    if previous == *failed {
+    if failed == Some(&previous) {
         // Applying the same again would only interrupt the service once more.
         return Err(DaemonError::new(
             ErrorCode::ApplyFailed,
             "the last known good configuration is the one that failed",
         ));
     }
-    subsystem.apply().await?;
-    subsystem.verify(&previous).await
+    if failed.is_some() || in_doubt {
+        // A service that still runs is better than one that cannot start with its configuration.
+        subsystem.check_live().await?;
+        subsystem.apply().await?;
+        subsystem.verify(&previous).await?;
+    }
+    subsystem.commit(&previous).await
 }
 
 #[cfg(test)]
@@ -199,7 +207,8 @@ mod tests {
 
     /// Records the steps, and fails those listed. A step is listed once per failure.
     struct Fake {
-        current: bool,
+        live: bool,
+        proven: bool,
         previous: &'static str,
         failing: Mutex<Vec<&'static str>>,
         steps: Mutex<Vec<String>>,
@@ -208,7 +217,8 @@ mod tests {
     impl Fake {
         fn new(failing: &[&'static str]) -> Self {
             Self {
-                current: false,
+                live: false,
+                proven: true,
                 previous: OLD,
                 failing: Mutex::new(failing.to_vec()),
                 steps: Mutex::default(),
@@ -250,8 +260,11 @@ mod tests {
         async fn render(&self, _: &DesiredState) -> Result<Artifact> {
             self.step("render").map(|()| Artifact::new(NEW))
         }
-        async fn is_current(&self, _: &Artifact) -> Result<bool> {
-            self.step("is_current").map(|()| self.current)
+        async fn is_live(&self, _: &Artifact) -> Result<bool> {
+            self.step("is_live").map(|()| self.live)
+        }
+        async fn is_proven(&self) -> Result<bool> {
+            self.step("is_proven").map(|()| self.proven)
         }
         async fn validate(&self, _: &Artifact) -> Result<()> {
             self.step("validate")
@@ -268,8 +281,8 @@ mod tests {
         async fn verify(&self, artifact: &Artifact) -> Result<()> {
             self.step(&format!("verify {}", artifact.contents()))
         }
-        async fn commit(&self, _: &Artifact) -> Result<()> {
-            self.step("commit")
+        async fn commit(&self, artifact: &Artifact) -> Result<()> {
+            self.step(&format!("commit {}", artifact.contents()))
         }
         async fn restore(&self) -> Result<Artifact> {
             self.step("restore").map(|()| Artifact::new(self.previous))
@@ -284,44 +297,45 @@ mod tests {
         assert_eq!(applied.artifact_hash, Artifact::new(NEW).hash());
         assert_eq!(
             steps,
-            "render, is_current, validate, swap, check_live, apply, verify new, commit"
+            "render, is_proven, is_live, validate, swap, check_live, apply, verify new, commit new"
         );
     }
 
     #[tokio::test]
     async fn a_current_artifact_is_only_verified() {
         let mut fake = Fake::new(&[]);
-        fake.current = true;
+        fake.live = true;
         let (result, steps) = fake.run().await;
         assert!(!result.unwrap().changed);
-        assert_eq!(steps, "render, is_current, verify new");
+        assert_eq!(steps, "render, is_proven, is_live, verify new");
     }
 
     #[tokio::test]
     async fn a_current_artifact_that_is_not_in_effect_is_applied_again() {
         let mut fake = Fake::new(&["verify new"]);
-        fake.current = true;
+        fake.live = true;
         let (result, steps) = fake.run().await;
         assert!(result.unwrap().changed);
         assert!(
-            steps.ends_with("apply, verify new, commit"),
+            steps.ends_with("apply, verify new, commit new"),
             "steps: {steps}"
         );
     }
 
     #[tokio::test]
     async fn every_failure_ends_in_the_right_rollback() {
-        let restored = "restore";
-        let reapplied = "restore, apply, verify old";
+        let restored = "restore, commit old";
+        let reapplied = "restore, check_live, apply, verify old, commit old";
         for (failing, rollback, last_steps) in [
             ("render", Rollback::NotNeeded, "render"),
-            ("is_current", Rollback::NotNeeded, "is_current"),
+            ("is_proven", Rollback::NotNeeded, "is_proven"),
+            ("is_live", Rollback::NotNeeded, "is_live"),
             ("validate", Rollback::NotNeeded, "validate"),
             ("swap", Rollback::Done, restored),
             ("check_live", Rollback::Done, restored),
             ("apply", Rollback::Done, reapplied),
             ("verify new", Rollback::Done, reapplied),
-            ("commit", Rollback::Done, reapplied),
+            ("commit new", Rollback::Done, reapplied),
         ] {
             let (result, steps) = Fake::new(&[failing]).run().await;
             let failure = result.unwrap_err();
@@ -338,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_rollback_keeps_the_original_error() {
-        for failing in ["restore", "apply", "verify old"] {
+        for failing in ["restore", "apply", "verify old", "commit old"] {
             // For `apply`, the first failure is that of the new artifact.
             let first = if failing == "apply" {
                 "apply"
@@ -350,6 +364,29 @@ mod tests {
             assert_eq!(failure.error, error(first));
             assert_eq!(failure.rollback, Rollback::Failed(error(failing)));
         }
+    }
+
+    /// The service may use an artifact from an earlier run, so putting the file back is not enough.
+    #[tokio::test]
+    async fn an_unproven_service_is_always_applied_and_verified_on_rollback() {
+        for failing in ["swap", "check_live"] {
+            let mut fake = Fake::new(&[failing]);
+            fake.proven = false;
+            let (result, steps) = fake.run().await;
+            assert_eq!(result.unwrap_err().rollback, Rollback::Done);
+            let expected = "restore, check_live, apply, verify old, commit old";
+            assert!(steps.ends_with(expected), "{failing}: {steps}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_does_not_restart_into_a_rejected_configuration() {
+        let mut fake = Fake::new(&["check_live", "check_live"]);
+        fake.proven = false;
+        let (result, steps) = fake.run().await;
+        let rollback = result.unwrap_err().rollback;
+        assert_eq!(rollback, Rollback::Failed(error("check_live")));
+        assert!(steps.ends_with("restore, check_live"), "{steps}");
     }
 
     #[tokio::test]
