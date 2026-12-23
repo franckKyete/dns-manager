@@ -40,6 +40,11 @@ pub fn get(paths: &Paths, path: &str) -> Result<Reply> {
     run(paths, Method::GET, path, READ_TIMEOUT)
 }
 
+/// Like [`get`], for an answer that can take the daemon up to `work` to find.
+pub fn get_after(paths: &Paths, path: &str, work: Duration) -> Result<Reply> {
+    run(paths, Method::GET, path, work + READ_TIMEOUT)
+}
+
 /// Asks the daemon to do something. Fails if there is no answer.
 pub fn post(paths: &Paths, path: &str) -> Result<Reply> {
     run(paths, Method::POST, path, CHANGE_TIMEOUT)

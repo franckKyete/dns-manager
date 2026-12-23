@@ -24,7 +24,10 @@ use sha2::{Digest, Sha256};
 use similar::TextDiff;
 
 pub use apply::apply;
-pub use inspect::{CaddyAdmin, Conflict, Inspection, Mention, Package, inspect, packages};
+pub use inspect::{
+    CaddyAdmin, Conflict, DnsmasqSettings, Inspection, Mention, Package, dnsmasq_settings, inspect,
+    packages,
+};
 pub use plan::{Change, Plan, plan};
 pub use teardown::{TeardownPlan, Undo, plan as plan_teardown, teardown};
 
@@ -141,7 +144,7 @@ fn unified_diff(target: Target, before: Option<&[u8]>, after: Option<&[u8]>) -> 
         .to_string()
 }
 
-fn sha256_hex(contents: &[u8]) -> String {
+pub(crate) fn sha256_hex(contents: &[u8]) -> String {
     hex::encode(Sha256::digest(contents))
 }
 

@@ -51,6 +51,12 @@ impl DropInFiles {
         self.previous_dir().join(FILE_NAME)
     }
 
+    /// Whether dnsmasq may run with something else than the live file, because an apply is in
+    /// progress or was left unfinished.
+    pub fn is_unproven(&self) -> io::Result<bool> {
+        self.marker().try_exists()
+    }
+
     /// Writes a new generation next to the live file, durably, and returns its path.
     ///
     /// Discards whatever an earlier run left staged. Also makes sure that there is a
@@ -79,7 +85,7 @@ impl DropInFiles {
     fn is_proven(&self) -> Result<bool> {
         let check = || -> io::Result<bool> {
             let live = read(&self.live())?.unwrap_or_default();
-            Ok(!self.marker().try_exists()? && read(&self.previous())? == Some(live))
+            Ok(!self.is_unproven()? && read(&self.previous())? == Some(live))
         };
         check().map_err(|error| failed("inspect", &self.dir, &error))
     }
