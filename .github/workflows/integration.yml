@@ -19,7 +19,7 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install what the suite runs
-        run: sudo apt-get update && sudo apt-get install -y dnsmasq-base dbus-daemon iproute2 util-linux
+        run: sudo apt-get update && sudo apt-get install -y dnsmasq-base dbus-daemon iproute2 polkitd util-linux
       - uses: Swatinem/rust-cache@v2
       - name: Run the suite as root, built as the ordinary user
         run: >-

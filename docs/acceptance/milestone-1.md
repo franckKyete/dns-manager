@@ -15,10 +15,10 @@ Run the commands from the repository, in one `bash` session, because later steps
 ```sh
 sudo pacman -S --needed base-devel git rustup dnsmasq polkit bind curl
 mkdir -p ~/m1-acceptance
-script -a ~/m1-acceptance/log.txt   # records everything from here on, until `exit`
+SHELL=/bin/bash script -a ~/m1-acceptance/log.txt
 ```
 
-In the shell that `script` opened:
+`script` opened a new shell, `bash`, and records everything until you `exit` it. In that shell:
 
 ```sh
 IFACE=$(ip -4 route show default | awk '{print $5; exit}')
@@ -35,7 +35,7 @@ systemctl is-active dnsmasq; systemctl is-enabled dnsmasq
 ```
 
 - [ ] The interface and address are those of your LAN. Bridges, containers, and VPNs do not count. If the LAN address is on a bridge such as `br0`, set `include_interfaces = ["br0"]` in step 3.
-- [ ] Nothing holds port 53 except possibly `systemd-resolve` on `127.0.0.53` and `127.0.0.54`, or dnsmasq itself. libvirt also runs a dnsmasq, on its bridge `virbr0`, and then ours cannot start. If you see it, add `except-interface=virbr0` to `/etc/dnsmasq.conf` now, before the backup.
+- [ ] Nothing holds port 53 except possibly `systemd-resolve` on `127.0.0.53` and `127.0.0.54`, or a dnsmasq that belongs to `dnsmasq.service`, which is then `active`. NetworkManager with `dns=dnsmasq` runs a dnsmasq of its own on `127.0.0.1`, and then ours cannot start: remove that setting and restart NetworkManager first. libvirt also runs a dnsmasq, on its bridge `virbr0`, and then ours cannot start. If you see it, add `except-interface=virbr0` to `/etc/dnsmasq.conf` now, before the backup.
 
 Back up, and keep the output of the third command:
 
@@ -188,8 +188,7 @@ sudo dns-manager reload; sleep 10; dig +short @127.0.0.1 x.second.test
 printf '\n[[zones]]\nname = "no spaces.test"\n' | sudo tee -a /etc/dns-manager/config.toml
 sudo dns-manager reload; echo "exit $?"
 sudo dns-manager status
-sudo sed -i '/"no spaces.test"/d' /etc/dns-manager/config.toml
-sudo sed -i '$d' /etc/dns-manager/config.toml      # its [[zones]] line
+sudo sed -i '/^\[\[zones\]\]$/{N;/no spaces/d}' /etc/dns-manager/config.toml   # only that block
 sudo dns-manager reload
 ```
 
@@ -211,7 +210,7 @@ dig +short @127.0.0.1 archlinux.org
 
 - [ ] Your address for the first two and the fourth. The AAAA answer has `status: NOERROR` and `ANSWER: 0`. The last one gives a public address.
 
-If this host has a firewall, other devices need port 53. Use the line for yours, and undo it at the end:
+If this host has a firewall, other devices need port 53. Use the line for yours. Step 12 undoes it:
 
 ```sh
 sudo ufw allow in on "$IFACE" to any port 53                      # ufw
@@ -308,16 +307,21 @@ echo 'local-ttl=5' | sudo tee -a /etc/dnsmasq.conf
 printf '\n[[zones]]\nname = "third.test"\n' | sudo tee -a /etc/dns-manager/config.toml
 sudo dns-manager reload; sleep 10; sudo dns-manager status
 dig +short @127.0.0.1 api.myapp.test
-sudo sed -i '$d' /etc/dnsmasq.conf        # the line we just added
+sudo sed -i '/^local-ttl=5$/d' /etc/dnsmasq.conf
 sleep 40; sudo dns-manager status; dig +short @127.0.0.1 api.third.test
 ```
 
 - [ ] First: `the last apply failed, the previous configuration is in use`, and the first zone still works. Then: it recovers by itself, and `third.test` is served.
 
-Reboot, run the commands of step 1 that set variables and the function `snapshot` of step 3 again, and then:
+Reboot, go to the repository, and record again:
 
 ```sh
-script -a ~/m1-acceptance/log.txt
+SHELL=/bin/bash script -a ~/m1-acceptance/log.txt
+```
+
+In the new shell, first run the second block of step 1 again, and define the function `snapshot` of step 3 without its last line, which would overwrite `before.txt`. Then:
+
+```sh
 systemctl is-active dnsmasq dns-manager
 sudo dns-manager status; dig +short @127.0.0.1 api.myapp.test
 ```
@@ -352,7 +356,16 @@ sudo gpasswd --delete "$USER" dns-manager
 sudo userdel dns-manager
 ```
 
-Undo the firewall rule of step 7, set the DNS server of the phone back to automatic, and end the recording with `exit`.
+Undo the firewall rule of step 7, with the line for the one you added:
+
+```sh
+sudo ufw delete allow in on "$IFACE" to any port 53
+sudo firewall-cmd --remove-service=dns
+sudo iptables -D INPUT -i "$IFACE" -p udp --dport 53 -j ACCEPT
+sudo iptables -D INPUT -i "$IFACE" -p tcp --dport 53 -j ACCEPT
+```
+
+Then set the DNS server of the phone back to automatic, and end the recording with `exit`.
 
 ## 13. Report
 
@@ -365,17 +378,28 @@ journalctl -u dns-manager -u dnsmasq -b --no-pager | tail -100
 
 ## Stop and go back
 
+First the line of step 10, if it is still there, because the teardown restores the original file only if nothing else changed in it:
+
 ```sh
+sudo sed -i '/^local-ttl=5$/d' /etc/dnsmasq.conf
 sudo dns-manager teardown --yes
 sudo systemctl disable --now dns-manager
+sudo cmp /etc/dnsmasq.conf ~/m1-acceptance/dnsmasq.conf.backup && echo "same bytes"
 ```
 
-If the teardown refuses or fails, do it by hand:
+If the teardown refuses or fails, or the bytes differ, do it by hand:
 
 ```sh
 sudo systemctl disable --now dns-manager
 sudo cp -a ~/m1-acceptance/dnsmasq.conf.backup /etc/dnsmasq.conf
+sudo rm -r /etc/dnsmasq.d/dns-manager
 sudo systemctl restart dnsmasq            # or `disable --now`, if you did not use it before
 ```
 
-Nothing else outside `/etc/dnsmasq.d/dns-manager`, `/etc/dns-manager`, and `/var/lib/dns-manager` was changed. This host's own name resolution never depended on dns-manager.
+Then undo what the steps themselves changed:
+
+- **Address, if you stopped in step 8:** `use_address "$NEW/${CIDR#*/}" "$CIDR"` in the same shell. Otherwise reconnect to the network, or reboot: the change was never saved.
+- **Users, if you stopped in step 6:** `sudo userdel m1member; sudo userdel m1stranger`.
+- **Everything else,** including the firewall rule and the DNS server of the phone: step 12. It may say that something is already gone.
+
+This host's own name resolution never depended on dns-manager.

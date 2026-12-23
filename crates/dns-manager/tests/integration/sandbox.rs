@@ -10,7 +10,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use rustix::process::geteuid;
+use rustix::fs::Mode;
+use rustix::process::{geteuid, umask};
 
 use crate::host::Host;
 
@@ -18,13 +19,16 @@ use crate::host::Host;
 const OUTSIDE: &str = "DNS_MANAGER_INTEGRATION_OUTSIDE";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Programs, and the Arch package of each.
-const PROGRAMS: [(&str, &str); 7] = [
+const PROGRAMS: [(&str, &str); 9] = [
     ("dnsmasq", "dnsmasq"),
     ("dbus-daemon", "dbus"),
     ("getent", "glibc"),
     ("ip", "iproute2"),
     ("mount", "util-linux"),
+    // `doctor` warns without polkit.
+    ("pkaction", "polkit"),
     ("setpriv", "util-linux"),
+    ("timeout", "coreutils"),
     ("unshare", "util-linux"),
 ];
 
@@ -32,6 +36,8 @@ const PROGRAMS: [(&str, &str); 7] = [
 pub fn isolated<F: FnOnce(&mut Host)>(scenario: F) {
     if let Ok(outside) = env::var(OUTSIDE) {
         require_isolation(&outside);
+        // The modes of the fixtures must not depend on who runs the suite.
+        umask(Mode::from_raw_mode(0o022));
         scenario(&mut Host::new());
         return;
     }

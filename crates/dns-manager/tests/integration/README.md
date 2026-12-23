@@ -4,10 +4,10 @@ Runs the real `dns-manager` binary and a real dnsmasq on a small LAN: this host,
 
 ## Run it
 
-It needs root, and `dnsmasq`, `dbus-daemon`, `ip`, `unshare`, `setpriv`, `mount`, and `getent`. On Arch:
+It needs root, and `dnsmasq`, `dbus-daemon`, `ip`, `unshare`, `setpriv`, `mount`, `getent`, `timeout`, and `pkaction`. On Arch:
 
 ```sh
-sudo pacman -S --needed dnsmasq dbus iproute2 util-linux
+sudo pacman -S --needed dnsmasq dbus iproute2 polkit util-linux
 ```
 
 This builds as you and runs only the tests as root, so no file in `target/` ends up owned by root:
@@ -38,6 +38,7 @@ The message starts with the subsystem and the artifact, such as `[dnsmasq: /etc/
 | `dns-manager` daemon, CLI, `bootstrap`, `teardown` | real, at the real paths, the daemon as the user `dns-manager` |
 | dnsmasq | real, on port 53, reading `/etc/dnsmasq.conf` |
 | Interface | one end of a veth pair called `lan0`. The other end is in the namespace of the LAN device |
+| systemd-resolved | only its sockets on `127.0.0.53:53`, which dnsmasq must not claim |
 | System bus | a private `dbus-daemon` |
 | **systemd** | **a stand-in** (`systemd.rs`) that starts and stops the two services |
 
