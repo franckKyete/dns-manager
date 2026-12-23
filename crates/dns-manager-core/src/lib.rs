@@ -1,5 +1,6 @@
 //! Rules, state, and reconciliation for dns-manager. No terminal output and no argument parsing.
 
+pub mod accounts;
 pub mod bootstrap;
 pub mod config;
 pub mod diagnostics;
