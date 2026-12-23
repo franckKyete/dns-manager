@@ -1,1 +1,155 @@
 //! Validation with messages that name the exact TOML key.
+
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use globset::Glob;
+
+use super::load::Problem;
+use super::model::{Config, DnsConfig, NetworkConfig, Upstreams, ZoneConfig};
+
+/// Upper bound of the quiet window (ADR-0004).
+const MAX_DEBOUNCE: Duration = Duration::from_secs(10);
+/// Largest TTL RFC 2181 allows.
+const MAX_TTL: u32 = i32::MAX as u32;
+/// `IFNAMSIZ` without the terminating NUL.
+const MAX_INTERFACE_NAME: usize = 15;
+
+/// Returns every problem that parsing alone cannot find.
+pub(super) fn validate(config: &Config) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    validate_network(&config.network, &mut problems);
+    validate_dns(&config.dns, &mut problems);
+    validate_zones(&config.zones, &mut problems);
+    for (key, interval) in [
+        (
+            "network.min_apply_interval",
+            config.network.min_apply_interval,
+        ),
+        (
+            "network.safety_poll_interval",
+            config.network.safety_poll_interval,
+        ),
+        ("lifecycle.audit_interval", config.lifecycle.audit_interval),
+        ("lifecycle.apply_timeout", config.lifecycle.apply_timeout),
+    ] {
+        if interval.is_zero() {
+            problems.push(Problem::new(key, "must be longer than zero"));
+        }
+    }
+    for (key, group) in [
+        ("access.socket_group", &config.access.socket_group),
+        ("access.admin_group", &config.access.admin_group),
+    ] {
+        if !is_group_name(group) {
+            problems.push(Problem::new(key, "not a valid group name"));
+        }
+    }
+    problems
+}
+
+fn validate_network(network: &NetworkConfig, problems: &mut Vec<Problem>) {
+    if let Some(address) = network.advertised_address
+        && (address.is_unspecified() || address.is_multicast() || address.is_broadcast())
+    {
+        problems.push(Problem::new(
+            "network.advertised_address",
+            "must be the address of a single host",
+        ));
+    }
+    if let Some(name) = &network.advertised_interface
+        && !is_interface_name(name)
+    {
+        problems.push(Problem::new(
+            "network.advertised_interface",
+            "not a valid interface name",
+        ));
+    }
+    for (key, globs) in [
+        ("include_interfaces", &network.include_interfaces),
+        ("exclude_interfaces", &network.exclude_interfaces),
+    ] {
+        for (index, glob) in globs.iter().enumerate() {
+            let key = format!("network.{key}[{index}]");
+            if glob.is_empty() {
+                problems.push(Problem::new(key, "must not be empty"));
+            } else if let Err(error) = Glob::new(glob) {
+                problems.push(Problem::new(key, error));
+            }
+        }
+    }
+    if network.debounce_interval > MAX_DEBOUNCE {
+        problems.push(Problem::new(
+            "network.debounce_interval",
+            "must be at most 10s",
+        ));
+    }
+}
+
+fn validate_dns(dns: &DnsConfig, problems: &mut Vec<Problem>) {
+    if let Upstreams::Servers(servers) = &dns.upstreams {
+        if servers.is_empty() {
+            problems.push(Problem::new(
+                "dns.upstreams",
+                "must list at least one server",
+            ));
+        }
+        for (index, server) in servers.iter().enumerate() {
+            if let Some(reason) = unusable_upstream(*server) {
+                problems.push(Problem::new(format!("dns.upstreams[{index}]"), reason));
+            }
+        }
+    }
+    if dns.record_ttl > MAX_TTL {
+        problems.push(Problem::new(
+            "dns.record_ttl",
+            format!("must be at most {MAX_TTL}"),
+        ));
+    }
+}
+
+fn unusable_upstream(server: IpAddr) -> Option<&'static str> {
+    // Other loopback addresses are legitimate, for example the systemd-resolved stub.
+    let is_dnsmasq = match server {
+        IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::LOCALHOST,
+        IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+    };
+    if is_dnsmasq {
+        Some("dnsmasq itself listens on this address, so queries would loop")
+    } else if server.is_unspecified() || server.is_multicast() {
+        Some("must be the address of a single host")
+    } else {
+        None
+    }
+}
+
+fn validate_zones(zones: &[ZoneConfig], problems: &mut Vec<Problem>) {
+    let mut seen = HashSet::new();
+    for (index, zone) in zones.iter().enumerate() {
+        if !seen.insert(&zone.name) {
+            problems.push(Problem::new(
+                format!("zones[{index}].name"),
+                format!("`{}` is already declared", zone.name),
+            ));
+        }
+    }
+}
+
+fn is_interface_name(name: &str) -> bool {
+    name.len() <= MAX_INTERFACE_NAME
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'/' | b':'))
+}
+
+fn is_group_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 32
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
