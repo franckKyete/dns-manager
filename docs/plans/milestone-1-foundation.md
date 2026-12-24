@@ -705,7 +705,7 @@ Staging and committing remain the user's responsibility.
 
 ## 16. Risks and follow-ups
 
-### Open: needs a decision by the maintainer
+### Accepted for Milestone 1, tracked in #44
 
 - **Control of the daemon's user means root.** dnsmasq starts as root and reads the drop-in, which the daemon's user owns. The options `conf-script` and `dhcp-script` in it run a program as root, and the polkit rule lets the same user restart dnsmasq. The daemon itself never renders such a line, but whoever takes over its user can write one. So the unprivileged user limits mistakes, not an attacker (`docs/research/polkit-systemd-dbus-rust.md` §5.2).
 
@@ -720,7 +720,7 @@ Staging and committing remain the user's responsibility.
   NoNewPrivileges=yes
   ```
 
-  Its cost: it breaks a dnsmasq that is also used for DHCP. To decide: install it from bootstrap, offer it, or accept the risk and document it in ADR-0001.
+  Its cost: it breaks a dnsmasq that is also used for DHCP. Decision: the risk is accepted for now (ADR-0001), and #44 removes it before Milestone 5.
 
 ### Risks
 
