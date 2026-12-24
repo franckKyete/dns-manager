@@ -107,9 +107,15 @@ pub(crate) fn start_warning(
         runs,
     };
     let claims = Claims::find(holders, demand);
+    // `may`, because dnsmasq can have been told to leave that interface alone.
+    let trouble = if runs {
+        "which may keep dnsmasq from restarting"
+    } else {
+        "which may keep dnsmasq from starting"
+    };
     if !claims.foreign.is_empty() {
         return Some(format!(
-            "port 53 is held by {}, which keeps dnsmasq from starting: {}",
+            "port 53 is held by {}, {trouble}: {}",
             list(&claims.foreign),
             claims.foreign_hint("run this again")
         ));
@@ -117,7 +123,7 @@ pub(crate) fn start_warning(
     // While dnsmasq runs, it is probably what cannot be seen.
     (!runs && !claims.unseen.is_empty()).then(|| {
         format!(
-            "port 53 is held by {}, which may keep dnsmasq from starting: {}",
+            "port 53 is held by {}, {trouble}: {}",
             list(&claims.unseen),
             claims.unseen_hint()
         )

@@ -40,6 +40,8 @@ pub struct Inspection {
     /// Settings of the administrator that make dnsmasq reject the drop-in.
     pub conflicts: Vec<Conflict>,
     pub(super) dnsmasq_conf: ConfFile,
+    /// Whether dnsmasq reads the live drop-in already.
+    pub(super) included: bool,
 }
 
 /// An option in the administrator's dnsmasq configuration that the drop-in cannot live with.
@@ -130,7 +132,7 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
     let zones: Vec<_> = config.zones.iter().map(|zone| &zone.name).collect();
     let dnsmasq_conf = ConfFile::read(host)?;
     let contents = dnsmasq_conf.contents.as_deref().unwrap_or_default();
-    let includes = Includes::find(contents);
+    let includes = Includes::find(&host.paths, contents);
     if includes.total() > 1 {
         warnings.push(format!(
             "{} includes {} {} times; one line is enough",
@@ -141,7 +143,9 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
     }
 
     let AdminConfig {
-        files, unreadable, ..
+        files,
+        included,
+        unreadable,
     } = config_files(&host.paths);
     warnings.extend(unreadable);
     if config.dns.upstreams == Upstreams::Inherit
@@ -192,6 +196,7 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         conflicts: find_conflicts(&files),
         warnings,
         dnsmasq_conf,
+        included,
     })
 }
 

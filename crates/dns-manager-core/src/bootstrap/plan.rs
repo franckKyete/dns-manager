@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use super::dnsmasq_conf::{INCLUDE_LINE, Includes, with_include};
+use super::dnsmasq_conf::{INCLUDE_LINE, with_include};
 use super::inspect::Inspection;
 use super::manifest::Record;
 use super::{Host, Target, unified_diff};
@@ -167,7 +167,7 @@ impl Plan {
 
         let conf = &inspection.dnsmasq_conf;
         let contents = conf.contents.as_deref().unwrap_or_default();
-        if Includes::find(contents).total() == 0 {
+        if !inspection.included {
             if conf.is_link {
                 self.blockers.push(blocker(
                     &format!(

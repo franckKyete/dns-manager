@@ -759,6 +759,29 @@ async fn a_foreign_holder_of_port_53_is_warned_about_before_any_change() {
     // Once ours runs, the two cannot be told apart.
     fixture.units.set_state(DNSMASQ, active(true));
     assert_eq!(warnings().await, None);
+    hold_as("unbound");
+    let warning = warnings().await.unwrap();
+    assert!(warning.contains("may keep dnsmasq from restarting"));
+}
+
+#[tokio::test]
+async fn an_include_in_another_spelling_or_file_is_used() {
+    for line in [
+        "conf-dir=/etc/dnsmasq.d//dns-manager,*.conf\n",
+        "conf-file=/etc/dnsmasq.d/dns-manager//dns-manager.conf\n",
+        "conf-file=/etc/more.conf\n",
+    ] {
+        let fixture = Fixture::stopped();
+        fixture.write(CONF, line);
+        fixture.write("etc/more.conf", "conf-dir=/etc/dnsmasq.d/./dns-manager\n");
+        fixture.write(DROP_IN, "local-service\nlocal-ttl=30\n");
+        let plan = fixture.plan().await;
+        assert_eq!(plan.blockers, [], "{line}");
+        let appends = |change: &Change| matches!(change, Change::AppendLine { .. });
+        assert!(!plan.changes.iter().any(appends), "{line}");
+        fixture.bootstrap().await.unwrap();
+        assert_eq!(fixture.read(CONF), line);
+    }
 }
 
 #[tokio::test]

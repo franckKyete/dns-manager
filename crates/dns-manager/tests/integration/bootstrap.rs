@@ -18,6 +18,8 @@ fn without_bootstrap_dnsmasq_is_left_alone() {
             fs::create_dir_all(dir).unwrap();
             chown(dir, Some(801), Some(801)).unwrap();
         }
+        // An administrator's dnsmasq that already works beside systemd-resolved.
+        host.append_to_dnsmasq_conf("\nbind-dynamic");
         host.systemd.run(Job::Start, DNSMASQ);
         assert_waits_for_bootstrap(host);
 
