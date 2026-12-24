@@ -1,0 +1,61 @@
+[Unit]
+Description=dns-manager daemon
+After=network.target
+# No After= for these: when both units change at once, systemd would hold back the restart of dnsmasq
+# until the daemon has stopped, while the daemon waits for that restart
+Wants=dnsmasq.service caddy.service
+
+[Service]
+Type=notify
+User=dns-manager
+Group=dns-manager
+ExecStart=/usr/bin/dns-manager daemon --config /etc/dns-manager/config.toml
+# An invalid file does not fail this: `dns-manager reload` reports it
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+# Retrying cannot fix an invalid configuration (2) or a second instance (3)
+RestartPreventExitStatus=2 3
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+StateDirectory=dns-manager
+StateDirectoryMode=0751
+RuntimeDirectory=dns-manager
+RuntimeDirectoryMode=0750
+# Removing the directory would unlink the lock file that keeps a second instance out
+RuntimeDirectoryPreserve=yes
+UMask=0077
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# /proc must stay readable for cross-UID PID liveness (ADR-0005)
+ProtectProc=default
+ProcSubset=all
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressAllow=localhost
+IPAddressDeny=any
+
+# The one narrow writable location outside the state directory
+ReadWritePaths=/etc/dnsmasq.d/dns-manager
+
+[Install]
+WantedBy=multi-user.target
