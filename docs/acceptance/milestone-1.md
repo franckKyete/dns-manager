@@ -159,7 +159,7 @@ sudo systemctl stop dnsmasq
 sudo dns-manager doctor; echo "exit $?"
 sudo systemctl start dnsmasq
 sudo systemctl reload dns-manager; echo "exit $?"
-journalctl -u dns-manager --no-pager | tail -3
+sudo journalctl -u dns-manager --no-pager | tail -3
 ```
 
 - [ ] While dnsmasq is stopped: `FAIL` for `units` and `dns-answers`, and `exit 5`. (If the daemon was faster and restarted dnsmasq, repeat it.)
@@ -248,7 +248,7 @@ NEW=${NEW:-$(ip -4 route get 1.1.1.1 | grep -oP 'src \K\S+')}; echo "$NEW"
 SECONDS=0
 until dig +short +tries=1 +time=1 @127.0.0.1 api.myapp.test | grep -qxF "$NEW"; do sleep 1; done; echo "after $SECONDS s"
 sudo dns-manager status
-journalctl -u dns-manager --no-pager | grep 'advertised address changed' | tail -1
+sudo journalctl -u dns-manager --no-pager | grep 'advertised address changed' | tail -1
 ```
 
 - [ ] At most about 40 s with the default settings: a poll every 30 s, 2 s to confirm, at most 5 s between applies, and the restart. (`Ctrl+C` if it takes longer, and keep the log.)
@@ -292,7 +292,7 @@ dig +short @127.0.0.1 api.myapp.test      # dnsmasq answers without the daemon
 echo '{broken' | sudo tee /var/lib/dns-manager/state.json
 sudo systemctl start dns-manager; sleep 5
 sudo dns-manager status
-journalctl -u dns-manager --no-pager | grep 'loaded a backup'
+sudo journalctl -u dns-manager --no-pager | grep 'loaded a backup'
 sudo sh -c 'ls -l /var/lib/dns-manager'
 sudo dns-manager status --json | grep -oE '"id":"[0-9a-f-]{36}"'
 sudo systemctl restart dns-manager; sleep 5; sudo dns-manager status
@@ -373,7 +373,7 @@ Post `~/m1-acceptance/log.txt`, or the relevant parts, on the acceptance issue. 
 
 ```sh
 sudo dns-manager status --json; sudo dns-manager doctor
-journalctl -u dns-manager -u dnsmasq -b --no-pager | tail -100
+sudo journalctl -u dns-manager -u dnsmasq -b --no-pager | tail -100
 ```
 
 ## Stop and go back
