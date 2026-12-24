@@ -14,25 +14,32 @@ The daemon must apply generated Caddy configuration on a stock Arch install, whe
    ```
 
    The `*.caddy` filter hides `.prev/` and `.staging/`. An import glob that matches nothing only warns, so the line may exist before the first file does. For Caddy, the daemon's unit gains `ReadWritePaths=/etc/caddy/dns-manager` and nothing else under `/etc`.
-3. **Swap.** Write to `.staging/`, validate, then `rename` over the live file, keeping the previous content in `.prev/`. There is no directory symlink swap: `caddy reload` re-adapts a single Caddyfile, so a directory pointer adds setup without adding safety.
-4. **Validation.** Copy the live Caddyfile to `/var/lib/dns-manager/caddy/validate/Caddyfile`, point its dns-manager import line at the staged file, and run `caddy validate --config` on the copy. This checks the whole configuration, including conflicts with the user's own sites, before the candidate reaches its live path.
-5. **Failure handling.**
-   - Validation fails: no swap, report `ApplyFailed`, leave the live content untouched.
-   - The reload job fails, whatever the cause (a port conflict, another broken file, out of memory): restore `.prev/`, reload again, emit `rolled-back` and a warning naming the underlying error, and let the 60-second audit retry with backoff.
-   - The second reload also fails: restart the unit once and emit an error.
+3. **Swap.** Write to `.staging/`, check, then `rename` over the live file, keeping the previous content in `.prev/`. There is no directory symlink swap: `caddy reload` re-adapts a single Caddyfile, so a directory pointer adds setup without adding safety.
+4. **Check before the swap.** Copy the live Caddyfile to `/var/lib/dns-manager/caddy/check/Caddyfile`, point its dns-manager import line at the staged file, and run `caddy adapt` on the copy. This finds syntax errors and duplicate sites, also those between a Route and the user's own sites. Everything else is left to Caddy's reload, which refuses a configuration it cannot run and keeps the old one.
 
-   Disk and running configuration are never knowingly left different.
-6. **Ownership boundary.** The daemon writes only inside `/etc/caddy/dns-manager/` and its own state directory. `bootstrap` owns the Caddyfile edit, validates the whole file after appending, and reverts on failure. `teardown` removes the line and the directory.
+   The same copy without the import line is the baseline. If the baseline fails too, the cause is not a Route: a mistake of the user, a variable that only `caddy.service` has, a relative import, or a file the daemon cannot read. The daemon then skips the check, lets the reload decide, and says in the error that the Caddyfile is the likely cause.
+5. **Isolating a Route.** All Routes are in the one live file. A Route that cannot be served is left out when the file is rendered, and reported as failed with the reason. The other Routes are applied.
+   - *Name collision.* The user's site wins. The adapted baseline lists the hosts the user already serves. Registering such a name fails with the new code `site-conflict` (exit category 3), which has no override. If the site is added later, the Route is left out, and every audit looks at it again. A user's own `*.<zone>` site replaces the page for unknown names in that Zone, with a warning; exact Routes keep working. Without a usable baseline, collisions are not known in advance: one makes the reload fail and holds back all Route changes until it is resolved.
+   - *Any other reason.* If the check fails, each Route that is new or changed since the last good file is checked alone. A bad one is left out until it changes or the daemon restarts.
+6. **Failed reload.** Whatever the cause (a port conflict, a broken file of the user, out of memory), restore `.prev/`, reload again, emit `rolled-back` and a warning naming the underlying error, and let the audit retry with backoff. No Route is singled out. If the second reload fails too, emit an error and leave Caddy alone: it keeps serving the last configuration it accepted.
+
+   The daemon never restarts a running Caddy. A restart stops it first, so a mistake in the user's Caddyfile would take every site down. A stopped Caddy is still started.
+7. **Ownership boundary.** The daemon writes only inside `/etc/caddy/dns-manager/` and its own state directory. `bootstrap` owns the Caddyfile edit, validates the whole file after appending, and reverts on failure. `teardown` removes the line and the directory.
 
 ## Considered Options
 
 - **Group access to the admin socket:** gives the daemon full, unauthenticated control of Caddy.
 - **A root-owned helper doing `POST /load`:** adds a second privilege boundary for no gain over `ExecReload`.
 - **An operator-exposed TCP admin endpoint:** the exposure Arch's packaged Caddyfile warns against.
+- **`caddy validate` as the check:** it also loads certificates and opens log files. As the daemon's user it fails on sites that Caddy itself runs without a problem, and one of them would block every Route change.
+- **One file per Route:** several files cannot be replaced in one step, and leaving a Route out at render time isolates it just as well.
+- **Restarting Caddy when the rollback fails:** turns a typo in the user's Caddyfile into an outage.
 
 ## Consequences
 
 - This supersedes the `POST /load` and symlink-swap recommendations in `docs/research/caddy-route-management-rust.md`. Its imported-sites approach still stands.
-- Relative imports in the user's Caddyfile would resolve from the validation copy's directory, so they are unsupported and reported by `doctor`.
+- This replaces FR-31's file per Route, FR-32's check with `caddy validate`, and FR-38's fallback to a restart.
+- Relative imports in the user's Caddyfile resolve from the copy's directory, so such a Caddyfile cannot be checked. `doctor` reports them.
+- **Accepted risk:** whoever takes over the daemon's user can make Caddy publish any file that Caddy can read, including the private key of its certificate authority. The daemon never renders such a configuration. This follows from the file permissions and was not tested.
 - The `doctor` check for the Caddy admin binding becomes a check that the import is present: the marker line exists, the directory holds at least one `*.caddy` file, and the live file parses.
 - The CA export helper from ADR-0006 remains the only component that uses Caddy's admin socket.

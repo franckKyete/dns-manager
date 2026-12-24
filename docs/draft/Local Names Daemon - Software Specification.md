@@ -103,7 +103,7 @@ A client sends a register request. The control server authenticates the caller b
 - FR-2. A route has: hostname, upstream (scheme `http` or `https`, host, port), owner (uid, label), optional binding, optional flags (pinned, insecure upstream TLS, websocket pass-through default on), creation and update timestamps, and a state (healthy, unhealthy, pending, failed).
 - FR-3. Hostnames must be lowercase RFC 1123 labels, at most 63 characters per label and 253 in total, and must sit inside a managed zone. Anything else is rejected with a specific error. The daemon never creates DNS overrides outside managed zones.
 - FR-4. Name derivation: the daemon can turn arbitrary text such as a branch name (`feature/Login_Page`) into a valid label (`feature-login-page`): lowercase, replace invalid runs with a single hyphen, trim hyphens, truncate to 63 characters with a short stable hash suffix when truncated.
-- FR-5. Hostname patterns: a registered name covers exactly that host. A route may be flagged as wildcard to also cover all deeper subdomains (for example `*.feature-login.myapp.test` for `api.` and `admin.` under one project). The most specific match wins.
+- FR-5. Hostname patterns: a registered name covers exactly that host. A route may be flagged as wildcard to also cover the names one level below it (for example `api.` and `admin.` under `feature-login.myapp.test`). Deeper names need a wildcard route of their own (ADR-0010). The most specific match wins.
 - FR-6. Collisions: re-registering a name with the same owner updates it (idempotent). A different owner is rejected unless the caller has admin rights and passes an explicit override. Reserved names (such as the status and CA-download hosts in 7.14 and 7.6) cannot be registered.
 - FR-7. A route with an unreachable upstream is kept, marked unhealthy, and served a friendly error page naming the hostname and upstream. It is not silently dropped.
 - FR-8. Upstream safety: by default upstream hosts must be loopback or private-range addresses or resolvable local names. Link-local ranges (for example the cloud metadata address), multicast and public addresses are rejected unless an administrator enables remote upstreams for that route.
@@ -166,9 +166,9 @@ A client sends a register request. The control server authenticates the caller b
 ### 7.8 Port allocation
 
 - FR-46. A register request may ask the daemon to allocate a port. The allocator picks from a configurable range (default 3000-3999 for apps, with a configurable reserved list for well-known tools), preferring a stable per-name port derived from the hostname, probing forward on conflict.
-- FR-47. A port is considered free only if no process listens on it and no other route holds it. The allocation is persisted and released on unregister.
+- FR-47. A port is considered free only if no process listens on it and nobody has reserved it. The reservation is persisted and released when the last route that uses it is unregistered. A reservation that no route ever used is released after 1 hour, unless something listens on the port (ADR-0012).
 - FR-48. Allocation reserves the number; it cannot force the app to bind it. The response states this, and the route stays pending-unhealthy until the upstream actually accepts connections.
-- FR-49. A caller may also supply an explicit port. Conflicts with another live route are rejected.
+- FR-49. A caller may also supply an explicit port. Several routes may use the same port. A port that a different owner reserved is rejected (ADR-0012).
 
 ### 7.9 Reconciliation and self-healing
 
