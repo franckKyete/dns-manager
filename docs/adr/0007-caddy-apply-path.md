@@ -7,10 +7,10 @@ The daemon must apply generated Caddy configuration on a stock Arch install, whe
 ## Decision
 
 1. **Apply path.** The daemon calls `ReloadOrRestartUnit("caddy.service", "replace")` through the same `UnitController` used for dnsmasq: reload when active, start when not. It never uses Caddy's admin socket.
-2. **Artifact location.** `/etc/caddy/dns-manager/`, owned `dns-manager:dns-manager` with mode `0755`, holds the live `dns-manager.caddy` (`0644`), `.prev/` as last known good, and `.staging/`. Bootstrap appends one line to `/etc/caddy/Caddyfile` between marker comments:
+2. **Artifact location.** `/etc/caddy/dns-manager/`, owned `dns-manager:dns-manager` with mode `0755`, holds the live `dns-manager.caddy` (`0644`), `.prev/` as last known good, and `.staging/`. Bootstrap appends one line to `/etc/caddy/Caddyfile`, with its marker as a comment on the same line:
 
    ```
-   import /etc/caddy/dns-manager/*.caddy
+   import /etc/caddy/dns-manager/*.caddy # managed by dns-manager
    ```
 
    The `*.caddy` filter hides `.prev/` and `.staging/`. An import glob that matches nothing only warns, so the line may exist before the first file does. For Caddy, the daemon's unit gains `ReadWritePaths=/etc/caddy/dns-manager` and nothing else under `/etc`.
@@ -24,7 +24,7 @@ The daemon must apply generated Caddy configuration on a stock Arch install, whe
 6. **Failed reload.** Whatever the cause (a port conflict, a broken file of the user, out of memory), restore `.prev/`, reload again, emit `rolled-back` and a warning naming the underlying error, and let the audit retry with backoff. No Route is singled out. If the second reload fails too, emit an error and leave Caddy alone: it keeps serving the last configuration it accepted.
 
    The daemon never restarts a running Caddy. A restart stops it first, so a mistake in the user's Caddyfile would take every site down. A stopped Caddy is still started.
-7. **Ownership boundary.** The daemon writes only inside `/etc/caddy/dns-manager/` and its own state directory. `bootstrap` owns the Caddyfile edit, validates the whole file after appending, and reverts on failure. `teardown` removes the line and the directory.
+7. **Ownership boundary.** The daemon writes only inside `/etc/caddy/dns-manager/` and its own state directory. `bootstrap` owns the Caddyfile edit. It checks the new file with `caddy adapt` and a sample site before the file goes live, because a Caddyfile that holds a single site without braces only breaks once the first Route is imported. It never runs `caddy validate` as root, which could leave log files behind that Caddy cannot write to. `teardown` removes the line and the directory.
 
 ## Considered Options
 
