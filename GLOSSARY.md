@@ -16,6 +16,10 @@ _Avoid_: Proxy rule, mapping, virtual host
 The destination of a route: scheme, host, and port.
 _Avoid_: Target, backend, endpoint
 
+**DNS Upstream**:
+A resolver that dnsmasq forwards queries to for names outside the managed zones, set with `dns.upstreams`.
+_Avoid_: Upstream (that is the destination of a route), forwarder, nameserver
+
 **Owner**:
 The caller identity that registered a route: its uid together with its label.
 _Avoid_: Creator, author, user

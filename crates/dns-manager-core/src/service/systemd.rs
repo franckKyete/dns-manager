@@ -20,6 +20,7 @@ const UNIT_INTERFACE: InterfaceName<'static> =
     InterfaceName::from_static_str_unchecked("org.freedesktop.systemd1.Unit");
 /// Jobs replace conflicting queued ones, as with `systemctl`.
 const JOB_MODE: &str = "replace";
+pub(super) const TIMEOUT_SETTING: &str = "lifecycle.apply_timeout";
 
 /// Controls units through systemd on the system bus.
 ///
@@ -28,7 +29,9 @@ const JOB_MODE: &str = "replace";
 #[derive(Debug, Clone)]
 pub struct SystemdUnits {
     bus: Bus,
-    apply_timeout: Duration,
+    timeout: Duration,
+    /// The key that sets the timeout, for the hint.
+    timeout_setting: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,11 +80,21 @@ trait Manager {
 }
 
 impl SystemdUnits {
-    /// Connects only when used. `apply_timeout` bounds each operation as a whole.
+    /// For the daemon. Connects only when used. `apply_timeout`, which is `lifecycle.apply_timeout`,
+    /// bounds each operation as a whole.
     pub fn new(apply_timeout: Duration) -> Self {
         Self {
+            timeout_setting: Some(TIMEOUT_SETTING),
+            ..Self::with_fixed_timeout(apply_timeout)
+        }
+    }
+
+    /// Like [`new`](Self::new), with a timeout that no setting changes.
+    pub fn with_fixed_timeout(timeout: Duration) -> Self {
+        Self {
             bus: Bus::System,
-            apply_timeout,
+            timeout,
+            timeout_setting: None,
         }
     }
 
@@ -104,9 +117,9 @@ impl SystemdUnits {
         unit: &str,
         work: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        tokio::time::timeout(self.apply_timeout, work)
+        tokio::time::timeout(self.timeout, work)
             .await
-            .unwrap_or_else(|_| Err(timeout_error(operation, unit)))
+            .unwrap_or_else(|_| Err(timeout_error(operation, unit, self.timeout_setting)))
     }
 
     async fn act(&self, action: UnitAction, unit: &str) -> Result<()> {

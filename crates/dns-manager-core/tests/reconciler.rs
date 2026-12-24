@@ -438,7 +438,7 @@ async fn a_failing_subsystem_backs_off_alone_and_recovers_with_a_change() {
 
     // The success has reset the backoff.
     broken.fail(&["validate"]);
-    daemon.handle.reconcile().await.unwrap();
+    daemon.handle.reload(Ok(quick(ttl(60)))).await.unwrap();
     sleep(ms(500)).await;
     assert_eq!(broken.rendered().len(), 6 + 1);
     // Nothing had to change, so nothing was validated.
@@ -458,7 +458,7 @@ async fn retries_keep_the_minimum_interval() {
     assert_eq!(dns.run_times(), [200, 5200, 10200].map(ms));
     // Asking again and again does not help.
     for _ in 0..20 {
-        daemon.handle.reconcile().await.unwrap();
+        daemon.handle.reload(Ok(config(""))).await.unwrap();
         sleep(ms(100)).await;
     }
     sleep(ms(1500)).await;
@@ -680,7 +680,7 @@ async fn a_reload_changes_the_revision_only_with_the_desired_state() {
     sleep(secs(10)).await;
     daemon.events();
 
-    let invalid = config::parse("dns.record_ttl = \"soon\"");
+    let invalid = config::parse("dns.record_ttl = \"soon\"").map_err(Into::into);
     let error = daemon.handle.reload(invalid).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidConfig);
     assert_eq!(daemon.warnings(), [WarningId::ConfigReloadFailed]);
@@ -702,7 +702,11 @@ async fn a_reload_changes_the_revision_only_with_the_desired_state() {
     // Zones and an address together are one change.
     daemon.events();
     let text = format!("network.advertised_address = \"{B}\"\n[[zones]]\nname = \"b.test\"\n");
-    let revision = daemon.handle.reload(config::parse(&text)).await.unwrap();
+    let revision = daemon
+        .handle
+        .reload(config::parse(&text).map_err(Into::into))
+        .await
+        .unwrap();
     assert_eq!(revision, 2);
     assert_eq!(host.stored().revision, 2);
     assert!(host.stored().zones.is_empty());
@@ -840,7 +844,7 @@ async fn stopping_waits_for_the_run_in_progress_but_not_forever() {
         let events = daemon.events.next().now_or_never();
         assert!(events.is_some());
         assert_eq!(dns.good.lock().unwrap().is_empty(), !finishes);
-        let error = daemon.handle.reconcile().await.unwrap_err();
+        let error = daemon.handle.reload(Ok(config(""))).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::DaemonUnreachable);
         assert_eq!(host.stored().revision, 1);
     }
@@ -978,7 +982,7 @@ async fn reloads_neither_delay_nor_hasten_a_changed_address() {
 
     // An unrelated change of the policy does not confirm the facts either.
     host.network.set(A);
-    daemon.handle.reconcile().await.unwrap();
+    daemon.handle.reload(Ok(config(""))).await.unwrap();
     sleep(ms(500)).await;
     let policy = "network.exclude_interfaces = [\"docker*\"]";
     daemon.handle.reload(Ok(config(policy))).await.unwrap();

@@ -114,7 +114,7 @@ impl Default for DnsConfig {
     }
 }
 
-/// Resolvers dnsmasq forwards to for names outside the managed Zones.
+/// The DNS Upstreams: resolvers that dnsmasq forwards to for names outside the managed Zones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upstreams {
     /// The servers the active network connection learned.

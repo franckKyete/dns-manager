@@ -718,6 +718,73 @@ async fn configuration_findings_do_not_block() {
 }
 
 #[tokio::test]
+async fn a_foreign_holder_of_port_53_is_warned_about_before_any_change() {
+    let fixture = Fixture::stopped();
+    let warnings = async || {
+        let inspection = inspect(&fixture.host).await.unwrap();
+        let port = |text: &String| text.starts_with("port 53 is held by ");
+        inspection.warnings.into_iter().find(port)
+    };
+    let listen = |address: &str| {
+        let line = format!("1: {address}:0035 00000000:0000 07 0:0 0:0 0 0 0 7 2\n");
+        fixture.write("proc/net/udp", &format!("header\n{line}"));
+    };
+    let hold_as = |name: &str| {
+        fixture.write("proc/12/comm", name);
+        fs::create_dir_all(fixture.path("proc/12/fd")).unwrap();
+        let _ = symlink("socket:[7]", fixture.path("proc/12/fd/3"));
+    };
+    // The stub of systemd-resolved is no problem.
+    listen("3500007F");
+    assert_eq!(warnings().await, None);
+
+    listen("00000000");
+    let unseen = warnings().await.unwrap();
+    assert!(unseen.contains("sudo ss -lunp"), "{unseen}");
+    hold_as("unbound");
+    let warning = warnings().await.unwrap();
+    assert!(
+        warning.contains("unbound (pid 12) on udp 0.0.0.0:53"),
+        "{warning}"
+    );
+    assert!(warning.contains("stop that service"), "{warning}");
+    assert!(!warning.contains("except-interface"), "{warning}");
+    assert_eq!(fixture.plan().await.blockers, []);
+
+    // The dnsmasq of virtual machines, on their bridge.
+    hold_as("dnsmasq");
+    listen("017AA8C0");
+    let warning = warnings().await.unwrap();
+    assert!(warning.contains("except-interface="), "{warning}");
+    // Once ours runs, the two cannot be told apart.
+    fixture.units.set_state(DNSMASQ, active(true));
+    assert_eq!(warnings().await, None);
+    hold_as("unbound");
+    let warning = warnings().await.unwrap();
+    assert!(warning.contains("may keep dnsmasq from restarting"));
+}
+
+#[tokio::test]
+async fn an_include_in_another_spelling_or_file_is_used() {
+    for line in [
+        "conf-dir=/etc/dnsmasq.d//dns-manager,*.conf\n",
+        "conf-file=/etc/dnsmasq.d/dns-manager//dns-manager.conf\n",
+        "conf-file=/etc/more.conf\n",
+    ] {
+        let fixture = Fixture::stopped();
+        fixture.write(CONF, line);
+        fixture.write("etc/more.conf", "conf-dir=/etc/dnsmasq.d/./dns-manager\n");
+        fixture.write(DROP_IN, "local-service\nlocal-ttl=30\n");
+        let plan = fixture.plan().await;
+        assert_eq!(plan.blockers, [], "{line}");
+        let appends = |change: &Change| matches!(change, Change::AppendLine { .. });
+        assert!(!plan.changes.iter().any(appends), "{line}");
+        fixture.bootstrap().await.unwrap();
+        assert_eq!(fixture.read(CONF), line);
+    }
+}
+
+#[tokio::test]
 async fn only_the_administrator_can_apply() {
     let mut fixture = Fixture::stopped();
     let plan = fixture.plan().await;

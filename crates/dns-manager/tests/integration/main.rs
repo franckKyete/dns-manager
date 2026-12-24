@@ -8,6 +8,7 @@
 )]
 
 mod apply;
+mod bootstrap;
 mod control;
 mod doctor;
 mod host;

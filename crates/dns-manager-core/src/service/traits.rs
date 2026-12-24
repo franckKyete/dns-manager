@@ -120,13 +120,15 @@ impl fmt::Display for UnitAction {
     }
 }
 
-/// The error of an operation that did not finish within the apply timeout.
-pub(super) fn timeout_error(operation: &str, unit: &str) -> DaemonError {
+/// The error of an operation that did not finish in time. `setting` is the key that sets the limit,
+/// if there is one.
+pub(super) fn timeout_error(operation: &str, unit: &str, setting: Option<&str>) -> DaemonError {
+    let raise = setting.map_or(String::new(), |key| format!(", or raise `{key}`"));
     DaemonError::new(
         ErrorCode::Timeout,
         format!("cannot {operation} {unit}: no result from systemd in time"),
     )
     .with_hint(format!(
-        "it may still finish: see `systemctl status {unit}`, or raise `lifecycle.apply_timeout`"
+        "it may still finish: see `systemctl status {unit}`{raise}"
     ))
 }

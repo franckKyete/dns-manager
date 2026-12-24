@@ -30,7 +30,7 @@ pub fn run(command: impl Future<Output = Result<ExitCode>>) -> ExitCode {
 
 /// Opens the host, if these arguments can lead to a change at all.
 pub async fn open_host(args: &ChangeArgs) -> Result<Host> {
-    let units = Arc::new(SystemdUnits::new(UNIT_TIMEOUT));
+    let units = Arc::new(SystemdUnits::with_fixed_timeout(UNIT_TIMEOUT));
     let host = Host::system(units, accounts::user(SERVICE_USER).await?);
     if !args.dry_run {
         host.require_admin()?;
