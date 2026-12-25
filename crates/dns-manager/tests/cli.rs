@@ -26,6 +26,7 @@ fn help_lists_every_planned_command() {
         "reload",
         "version",
         "completions",
+        "slug",
         "bootstrap",
         "teardown",
         "daemon",
@@ -72,6 +73,33 @@ fn completions_go_to_stdout() {
             .stderr("");
     }
     dns_manager().args(["completions", "dos"]).assert().code(2);
+}
+
+#[test]
+fn slug_turns_text_into_a_label_without_a_daemon() {
+    let slug = |args: &[&str]| {
+        let mut command = dns_manager();
+        command.args(["--root", "/nonexistent", "slug"]).args(args);
+        command.assert()
+    };
+    slug(&["feature/Login_Page"])
+        .success()
+        .stdout("feature-login-page\n")
+        .stderr("");
+    slug(&["feature/Login_Page", "--json"])
+        .success()
+        .stdout("{\"ok\":true,\"data\":{\"slug\":\"feature-login-page\"}}\n")
+        .stderr("");
+    slug(&["//"])
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::starts_with("error[invalid-request]: "));
+    slug(&["", "--json"])
+        .code(2)
+        .stdout(predicate::str::starts_with(
+            r#"{"ok":false,"error":{"code":"invalid-request","#,
+        ))
+        .stderr(predicate::str::starts_with("error[invalid-request]: "));
 }
 
 #[test]
