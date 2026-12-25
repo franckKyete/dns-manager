@@ -36,6 +36,19 @@ pub struct Rendered {
     /// The Routes that `artifact` does not serve although the Desired State holds them, with the
     /// reason of each. Empty for a subsystem that does not serve Routes.
     pub left_out: LeftOut,
+    /// Set if the host is not set up for this subsystem, and why. There is nothing to apply then.
+    /// That is no fault as long as the Desired State has no Route.
+    pub not_set_up: Option<DaemonError>,
+}
+
+impl Rendered {
+    /// Nothing, because the host is not set up for the subsystem.
+    pub fn not_set_up(reason: DaemonError) -> Self {
+        Self {
+            not_set_up: Some(reason),
+            ..Artifact::new("").into()
+        }
+    }
 }
 
 /// Routes that could not be served, and why.
@@ -47,6 +60,7 @@ impl From<Artifact> for Rendered {
         Self {
             artifact,
             left_out: LeftOut::new(),
+            not_set_up: None,
         }
     }
 }
@@ -86,6 +100,9 @@ pub trait Subsystem: Send + Sync {
 
     /// Whether what [`render`](Self::render) reads differs between the two states. A change that
     /// does not is none of this subsystem's business, and does not run it.
+    ///
+    /// For the proxy this has to be so for any change of any stored Route, of the Zones, and of
+    /// the Advertised Address: whoever waits for a Route counts on the proxy running for it.
     fn input_changed(&self, before: &DesiredState, after: &DesiredState) -> bool;
 
     /// The least time from a run that changed something, or failed, to the next run.
@@ -139,6 +156,9 @@ pub struct Applied {
     pub changed: bool,
     /// The Routes of the Desired State that the artifact does not serve. It serves all others.
     pub left_out: LeftOut,
+    /// The host is not set up for the subsystem, which has nothing to do there. No artifact is
+    /// live then, and `artifact_hash` means nothing.
+    pub not_set_up: bool,
 }
 
 /// Why the artifact is not in use, and what is in use instead.
@@ -151,6 +171,9 @@ pub struct Failure {
     /// The Routes that rendering left out, which have a reason of their own. Empty if rendering
     /// itself failed. Boxed to keep the error small.
     pub left_out: Box<LeftOut>,
+    /// The service was found not to do what the last known good artifact says, and could not be
+    /// made to. So nothing is known to be served.
+    pub unserved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,32 +202,66 @@ pub async fn run(
         error,
         rollback: Rollback::NotNeeded,
         left_out: Box::default(),
+        unserved: false,
     })?;
-    let Rendered { artifact, left_out } = rendered;
-    let untouched = |error| Failure {
+    let Rendered {
+        artifact,
+        left_out,
+        not_set_up,
+    } = rendered;
+    if let Some(error) = not_set_up {
+        if desired.routes.is_empty() {
+            return Ok(Applied {
+                artifact_hash: artifact.hash(),
+                changed: false,
+                left_out,
+                not_set_up: true,
+            });
+        }
+        return Err(Failure {
+            error,
+            rollback: Rollback::NotNeeded,
+            left_out: Box::default(),
+            unserved: true,
+        });
+    }
+    // Set once the service is seen not to do what the live artifact says.
+    let mut unserved = false;
+    let untouched = |error, unserved| Failure {
         error,
         rollback: Rollback::NotNeeded,
         left_out: Box::new(left_out.clone()),
+        unserved,
     };
     let applied = |changed| Applied {
         artifact_hash: artifact.hash(),
         changed,
         left_out: left_out.clone(),
+        not_set_up: false,
     };
     // Whether the service may use something else than the last known good artifact.
-    let mut in_doubt = !subsystem.is_proven().await.map_err(untouched)?;
-    if !in_doubt && subsystem.is_live(&artifact).await.map_err(untouched)? {
+    let proven = subsystem.is_proven().await;
+    let mut in_doubt = !proven.map_err(|error| untouched(error, false))?;
+    let live = !in_doubt && {
+        let live = subsystem.is_live(&artifact).await;
+        live.map_err(|error| untouched(error, false))?
+    };
+    if live {
         in_doubt = true;
         match subsystem.verify(&artifact).await {
             Ok(()) => return Ok(applied(false)),
-            Err(error) => tracing::warn!(
-                subsystem = %subsystem.id(),
-                %error,
-                "the live configuration is not in effect, applying it again"
-            ),
+            Err(error) => {
+                unserved = true;
+                tracing::warn!(
+                    subsystem = %subsystem.id(),
+                    %error,
+                    "the live configuration is not in effect, applying it again"
+                );
+            }
         }
     }
-    subsystem.validate(&artifact).await.map_err(untouched)?;
+    let valid = subsystem.validate(&artifact).await;
+    valid.map_err(|error| untouched(error, unserved))?;
 
     let mut applied_it = false;
     match install(subsystem, &artifact, &mut applied_it).await {
@@ -217,6 +274,7 @@ pub async fn run(
             };
             Err(Failure {
                 error,
+                unserved: unserved && rollback != Rollback::Done,
                 rollback,
                 left_out: Box::new(left_out),
             })

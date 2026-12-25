@@ -106,7 +106,8 @@ impl RouteBook {
     }
 
     /// A run for `revision`, which was given `routes`, failed with `error`. The proxy serves what
-    /// it served before, unless it is `down`.
+    /// it served before, unless it is `down`: stopped, or not
+    /// known to serve any of it.
     pub(super) fn failed(
         &mut self,
         revision: u64,

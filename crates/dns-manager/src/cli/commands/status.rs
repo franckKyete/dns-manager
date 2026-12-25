@@ -84,6 +84,7 @@ fn describe_subsystem(status: &SubsystemStatus) -> String {
         Some(ApplyResult::RolledBack) => {
             "the last apply failed, the previous configuration is in use".to_owned()
         }
+        Some(ApplyResult::NotSetUp) => "not set up".to_owned(),
         Some(ApplyResult::Unknown) => "unknown".to_owned(),
     };
     if let Some(state) = &status.unit_state {

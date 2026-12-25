@@ -706,6 +706,7 @@ impl Reconciler {
                     // Unknown, but the subsystem itself knows what it left unfinished.
                     rollback: Rollback::NotNeeded,
                     left_out: Box::default(),
+                    unserved: false,
                 })
             });
             let unit_state = AssertUnwindSafe(units.unit_state(unit_of(id))).catch_unwind();
@@ -746,8 +747,12 @@ impl Reconciler {
                     self.routes.applied(revision, routes, applied.left_out);
                 }
                 self.status.update(|facts| {
-                    facts.record_applied(subsystem, revision, applied.artifact_hash);
-                    facts.set_unit_state(subsystem, unit_state);
+                    if applied.not_set_up {
+                        facts.record_not_set_up(subsystem, revision);
+                    } else {
+                        facts.record_applied(subsystem, revision, applied.artifact_hash);
+                        facts.set_unit_state(subsystem, unit_state);
+                    }
                 });
                 if applied.changed {
                     self.events.publish(service_event(subsystem));
@@ -761,12 +766,14 @@ impl Reconciler {
             }
             Err(failure) => {
                 let rolled_back = failure.rollback == Rollback::Done;
+                let unserved = failure.unserved;
                 let left_out = (*failure.left_out).clone();
                 let error = full_error(failure);
                 if subsystem == SubsystemId::Proxy {
-                    let down = unit_state
+                    let stopped = unit_state
                         .as_deref()
                         .is_some_and(|state| !is_serving(state));
+                    let down = stopped || unserved;
                     self.routes.failed(revision, routes, left_out, &error, down);
                 }
                 self.status.update(|facts| {

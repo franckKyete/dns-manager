@@ -428,13 +428,13 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, Permissions::from_mode(0o700))
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     spawn_blocking(operation).await.unwrap_or_else(|error| {
         Err(DaemonError::new(
             ErrorCode::Internal,
-            format!("a file operation of the Caddy check did not finish: {error}"),
+            format!("a file operation on the Caddy file did not finish: {error}"),
         ))
     })
 }
