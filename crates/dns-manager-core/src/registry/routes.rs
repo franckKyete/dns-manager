@@ -6,7 +6,7 @@ use super::upstream::{self, Site};
 use super::{Context, DEFAULT_LABEL, Outcome, Registration};
 use crate::domain::hostname::Hostname;
 use crate::domain::route::{Owner, Route, RouteOptions};
-use crate::domain::zone::{TlsMode, is_reserved, managed_zones, zone_of};
+use crate::domain::zone::{is_reserved, managed_zones, zone_of};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::ids::RouteId;
 use crate::state::State;
@@ -37,7 +37,10 @@ pub(super) fn register(
         let message = format!("`{hostname}` is reserved for dns-manager");
         return Err(DaemonError::new(ErrorCode::NameReserved, message));
     }
-    check_user_sites(context, &hostname, request.wildcard, tls)?;
+    let user_sites = context.user_sites;
+    if let Some(error) = user_sites.conflict(&hostname, tls, request.wildcard) {
+        return Err(error);
+    }
 
     let caller = context.caller;
     let existing = state.routes.get(&hostname);
@@ -179,26 +182,6 @@ fn owner_label(label: Option<&str>) -> Result<&str> {
         return Err(DaemonError::new(ErrorCode::InvalidRequest, message));
     }
     Ok(label)
-}
-
-fn check_user_sites(
-    context: &Context<'_>,
-    hostname: &Hostname,
-    wildcard: bool,
-    tls: TlsMode,
-) -> Result<()> {
-    let port = match tls {
-        TlsMode::Internal => 443,
-        TlsMode::HttpOnly => 80,
-    };
-    let below = wildcard.then(|| format!("*.{hostname}"));
-    let mut hosts = std::iter::once(hostname.as_str()).chain(below.as_deref());
-    let Some(host) = hosts.find(|host| context.user_sites.serves(host, port)) else {
-        return Ok(());
-    };
-    let message = format!("your own Caddyfile already serves `{host}`");
-    Err(DaemonError::new(ErrorCode::SiteConflict, message)
-        .with_hint("remove the site from the Caddyfile, or register another name"))
 }
 
 /// Another Owner has the hostname.

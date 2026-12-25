@@ -4,11 +4,12 @@
 //! is parsed into one here. The state file could have been edited by hand, so a Route that does not
 //! parse is left out, not written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
 use sha2::{Digest, Sha256};
 
+use super::collisions::UserSites;
 use crate::domain::hostname::Hostname;
 use crate::domain::route::Route;
 use crate::domain::upstream::{HostHeader, Scheme, UpstreamHost};
@@ -37,6 +38,10 @@ pub struct CaddyFile {
     pub blocks: BTreeMap<Hostname, String>,
     /// The Routes of the Desired State that are not in the file, with the reason of each.
     pub left_out: LeftOut,
+    /// The Zones whose page for unknown names a `*.<zone>` site of the user replaces.
+    pub replaced_pages: BTreeSet<Hostname>,
+    /// Names left off the Zone pages because Caddy refuses them beside the user's Caddyfile.
+    pub refused_pages: BTreeSet<String>,
 }
 
 impl From<CaddyFile> for Rendered {
@@ -51,11 +56,26 @@ impl From<CaddyFile> for Rendered {
 /// The complete file for the Routes and Zones of `desired`, sorted by hostname. Equal inputs give
 /// identical bytes.
 pub fn render(desired: &DesiredState) -> CaddyFile {
+    render_beside(desired, &UserSites::default())
+}
+
+/// Like [`render`], but leaving out what would collide with the user's own sites, which win.
+pub fn render_beside(desired: &DesiredState, user: &UserSites) -> CaddyFile {
+    render_without(desired, user, &BTreeSet::new())
+}
+
+/// Like [`render_beside`], and with the names in `refused` left off the Zone pages.
+pub(super) fn render_without(
+    desired: &DesiredState,
+    user: &UserSites,
+    refused: &BTreeSet<String>,
+) -> CaddyFile {
     let mut blocks = BTreeMap::new();
     let mut left_out = LeftOut::new();
     for (hostname, route) in &desired.routes {
         // The one place where a Route is left out.
-        match Served::new(hostname, route, desired) {
+        match Served::new(hostname, route, desired).and_then(|served| served.beside(hostname, user))
+        {
             Ok(served) => {
                 blocks.insert(hostname.clone(), served.block(hostname));
             }
@@ -70,13 +90,19 @@ pub fn render(desired: &DesiredState) -> CaddyFile {
         .iter()
         .map(|(hostname, block)| ((hostname, false), block.clone()))
         .collect();
+    let mut replaced_pages = BTreeSet::new();
     for (zone, tls) in &desired.zones {
         // A left out Route does not replace anything, so its name still has a page.
         let route = desired
             .routes
             .get(zone)
             .filter(|_| blocks.contains_key(zone));
-        if let Some(block) = zone_block(zone, *tls, route, &desired.zones) {
+        if user.serves(&format!("*.{zone}"), *tls) {
+            replaced_pages.insert(zone.clone());
+        }
+        let left_to_others =
+            |address: &String| user.serves(address, *tls) || refused.contains(address);
+        if let Some(block) = zone_block(zone, *tls, route, &desired.zones, left_to_others) {
             sites.insert((zone, true), block);
         }
     }
@@ -94,6 +120,8 @@ pub fn render(desired: &DesiredState) -> CaddyFile {
         artifact: Artifact::new(format!("{HEADER}\n{proof}{sites}")),
         blocks,
         left_out,
+        replaced_pages,
+        refused_pages: refused.clone(),
     }
 }
 
@@ -188,6 +216,14 @@ impl Served {
         })
     }
 
+    /// `site-conflict` if the user's Caddyfile already serves one of the addresses.
+    fn beside(self, hostname: &Hostname, user: &UserSites) -> Result<Self> {
+        match user.conflict(hostname, self.tls, self.wildcard) {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
+    }
+
     fn block(&self, hostname: &Hostname) -> String {
         let mut addresses = vec![hostname.to_string()];
         if self.wildcard {
@@ -245,31 +281,54 @@ impl Served {
     }
 }
 
-/// The site with the "no such route" page, or `None` if Routes have taken all its names. `route` is
-/// the Route on the Zone's own name, if one is served.
+/// The site with the "no such route" page, or `None` if Routes and others have taken all its names.
+/// `route` is the Route on the Zone's own name, if one is served. `left_to_others` says which names
+/// the page must not have, because of the user's sites.
 fn zone_block(
     zone: &Hostname,
     tls: TlsMode,
     route: Option<&Route>,
     zones: &BTreeMap<Hostname, TlsMode>,
+    left_to_others: impl Fn(&String) -> bool,
 ) -> Option<String> {
     let mut addresses = Vec::new();
     if route.is_none() && zone.as_str() != PROOF_HOST {
         addresses.push(zone.to_string());
     }
     if route.is_some_and(|route| route.options.wildcard) {
-        // The wildcard Route must not take the Reserved Hosts, and an exact name beats it. A
-        // Reserved Host that is a Zone itself has that Zone's site.
-        let reserved = RESERVED_LABELS.map(|label| format!("{label}.{zone}"));
-        let without_site = |name: &String| !zones.keys().any(|zone| zone.as_str() == name);
-        addresses.extend(reserved.into_iter().filter(without_site));
+        // The wildcard Route must not take the Reserved Hosts, and an exact name beats it.
+        addresses.extend(reserved_names(zone, zones));
     } else {
         addresses.push(format!("*.{zone}"));
     }
-    if addresses.is_empty() {
-        return None;
-    }
-    Some(format!(
+    addresses.retain(|address| !left_to_others(address));
+    (!addresses.is_empty()).then(|| page_site(zone, tls, &addresses))
+}
+
+/// The Reserved Hosts of `zone` that its page can stand in for. One that is a Zone itself has that
+/// Zone's site.
+fn reserved_names(
+    zone: &Hostname,
+    zones: &BTreeMap<Hostname, TlsMode>,
+) -> impl Iterator<Item = String> {
+    RESERVED_LABELS
+        .map(|label| format!("{label}.{zone}"))
+        .into_iter()
+        .filter(|name| !zones.keys().any(|zone| zone.as_str() == name))
+}
+
+/// Every name that the page of `zone` can have, whatever the Routes are.
+pub(super) fn page_addresses(zone: &Hostname, zones: &BTreeMap<Hostname, TlsMode>) -> Vec<String> {
+    let own = (zone.as_str() != PROOF_HOST).then(|| zone.to_string());
+    own.into_iter()
+        .chain([format!("*.{zone}")])
+        .chain(reserved_names(zone, zones))
+        .collect()
+}
+
+/// The site of the "no such route" page of `zone` under `addresses`, which must not be empty.
+pub(super) fn page_site(zone: &Hostname, tls: TlsMode, addresses: &[String]) -> String {
+    format!(
         "# Zone {zone}\n\
          {} {{\n\
          {}\
@@ -277,9 +336,9 @@ fn zone_block(
          \t{HTML}\n\
          \trespond \"{NO_ROUTE_PAGE}\" 404\n\
          }}\n",
-        site_address(&addresses, tls),
+        site_address(addresses, tls),
         tls_line(tls),
-    ))
+    )
 }
 
 fn site_address(names: &[String], tls: TlsMode) -> String {

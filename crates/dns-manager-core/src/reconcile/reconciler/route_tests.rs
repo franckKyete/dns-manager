@@ -86,8 +86,8 @@ impl Subsystem for Fake {
             SubsystemId::Proxy => MIN_RELOAD_INTERVAL,
         }
     }
-    fn user_sites(&self) -> UserSites {
-        self.user_sites.lock().unwrap().clone()
+    fn user_sites(&self) -> Option<UserSites> {
+        (self.id == SubsystemId::Proxy).then(|| self.user_sites.lock().unwrap().clone())
     }
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
         self.runs.lock().unwrap().push(self.started.elapsed());

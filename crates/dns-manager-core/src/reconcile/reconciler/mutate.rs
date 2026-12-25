@@ -7,7 +7,7 @@ use super::{Input, Reconciler, ReconcilerHandle, stopped};
 use crate::domain::hostname::Hostname;
 use crate::domain::route::Route;
 use crate::error::Result;
-use crate::registry::{self, Caller, Context, Request, UserSites};
+use crate::registry::{self, Caller, Context, Request};
 use crate::time::Timestamp;
 
 /// A request on its way to the single writer.
@@ -63,10 +63,12 @@ impl Reconciler {
 
     async fn mutate(&mut self, caller: Caller, request: &Request) -> Result<Mutated> {
         let config = self.config.borrow().clone();
-        let mut user_sites = UserSites::default();
-        for lane in self.lanes.iter() {
-            user_sites.extend(lane.subsystem.user_sites());
-        }
+        // Only the proxy has any.
+        let user_sites = self
+            .lanes
+            .iter()
+            .find_map(|lane| lane.subsystem.user_sites());
+        let user_sites = user_sites.unwrap_or_default();
         let context = Context {
             config: &config,
             caller,

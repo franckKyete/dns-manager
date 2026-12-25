@@ -195,7 +195,11 @@ If the check fails but the baseline passes:
 
 1. Each Route whose block is not in `.prev/` word for word is checked alone, together with the baseline.
 2. Those that fail are left out, and remembered until their block changes or the daemon restarts.
-3. The rest is checked once more. If it still fails, the run fails as a whole.
+3. The rest is checked once more. If it still fails, or step 2 found nothing, the other Routes are checked alone in the same way: a change of the user's Caddyfile can break a Route that did not change, such as a second way to get the certificate of its name. If it still fails after that, the run fails as a whole.
+
+Before step 2, the names of the Zone pages are checked. A user's site on such a name, even on another port, can make Caddy refuse ours ("more than one automation policy"). Each refused name is left off its page, with a warning. Then the file with no Route is checked. If that fails, no Route is to blame, and the run fails.
+
+A `caddy adapt` that is killed by a signal has not judged the file: no Route is blamed, and on the baseline the run fails.
 
 ### 5.4 When Caddy is not set up
 

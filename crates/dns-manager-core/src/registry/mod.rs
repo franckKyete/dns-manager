@@ -6,12 +6,11 @@ mod routes;
 mod tests;
 pub mod upstream;
 
-use std::collections::BTreeSet;
-
 use crate::config::Config;
 use crate::domain::hostname::Hostname;
 use crate::domain::upstream::Upstream;
 use crate::error::Result;
+pub use crate::proxy::collisions::UserSites;
 use crate::state::State;
 use crate::time::Timestamp;
 
@@ -68,41 +67,6 @@ impl Registration {
             bindings: false,
             pinned: false,
         }
-    }
-}
-
-/// The names that the user's own configuration of the proxy serves, each with its port.
-///
-/// Empty as long as nothing has read that configuration.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UserSites(BTreeSet<(String, u16)>);
-
-impl UserSites {
-    /// Whether the user's configuration serves `host`, which may start with `*.`, on `port`.
-    pub fn serves(&self, host: &str, port: u16) -> bool {
-        self.0.contains(&(host.to_ascii_lowercase(), port))
-    }
-}
-
-impl<H: AsRef<str>> FromIterator<(H, u16)> for UserSites {
-    fn from_iter<I: IntoIterator<Item = (H, u16)>>(sites: I) -> Self {
-        let lowercase = |(host, port): (H, u16)| (host.as_ref().to_ascii_lowercase(), port);
-        Self(sites.into_iter().map(lowercase).collect())
-    }
-}
-
-impl Extend<(String, u16)> for UserSites {
-    fn extend<I: IntoIterator<Item = (String, u16)>>(&mut self, sites: I) {
-        self.0.extend(sites);
-    }
-}
-
-impl IntoIterator for UserSites {
-    type Item = (String, u16);
-    type IntoIter = std::collections::btree_set::IntoIter<(String, u16)>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
     }
 }
 

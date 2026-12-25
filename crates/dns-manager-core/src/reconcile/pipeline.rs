@@ -92,9 +92,9 @@ pub trait Subsystem: Send + Sync {
     fn min_interval(&self, network: &NetworkConfig) -> Duration;
 
     /// The names that the user's own configuration of the service serves, as last seen. A new
-    /// Route must not take one of them.
-    fn user_sites(&self) -> UserSites {
-        UserSites::default()
+    /// Route must not take one of them. `None` for a service without such a configuration.
+    fn user_sites(&self) -> Option<UserSites> {
+        None
     }
 
     /// Equal states give equal artifacts.
