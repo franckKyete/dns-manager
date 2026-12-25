@@ -41,6 +41,7 @@ use super::doctor::SharedDoctor;
 use super::ports;
 use super::reload::Reloader;
 use super::routes;
+use super::zones;
 use crate::api::{self, VersionReport};
 
 const SOCKET_MODE: u32 = 0o660;
@@ -284,6 +285,7 @@ impl Api {
             .route(api::RELOAD, post(reload))
             .route(api::VERSION, get(version))
             .merge(routes::router())
+            .merge(zones::router())
             .merge(ports::router());
         guarded(routes, self.access.clone()).with_state(self)
     }

@@ -3,7 +3,7 @@
 //!
 //! Run with `UPDATE_GOLDEN=1` to write the golden files again after a deliberate change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -239,6 +239,93 @@ fn caddy_accepts_every_golden_file() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+/// Labels that start with `xn--`, most of them nonsense, from a fixed sequence.
+fn xn_labels() -> Vec<String> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-";
+    let mut seed = 1u64;
+    let mut next = move |below: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % below
+    };
+    let mut labels: Vec<_> = ["mnchen-3ya", "ls8h", "zzzzzzzz", "99999999999", "a", "abc"]
+        .map(|rest| format!("xn--{rest}"))
+        .into();
+    labels.extend((0..3000).map(|_| {
+        let rest: String = (0..=next(12))
+            .map(|_| char::from(ALPHABET[next(ALPHABET.len())]))
+            .collect();
+        format!("xn--{}", rest.trim_end_matches('-'))
+    }));
+    labels
+}
+
+/// Whatever the rules let through has to load: a name that Caddy refuses would hold back every
+/// change. `caddy adapt` does not tell, so the file is validated, which provisions it.
+#[test]
+fn caddy_loads_every_xn_name_that_is_let_through() {
+    let names: BTreeSet<_> = xn_labels()
+        .into_iter()
+        .filter_map(|label| format!("{label}.a.test").parse::<Hostname>().ok())
+        .collect();
+    let (allowed, refused): (Vec<_>, Vec<_>) =
+        names.iter().partition(|name| name.check_idna().is_ok());
+    assert!(allowed.len() > 100 && refused.len() > 100);
+
+    // As Upstream and `Host` header such a name is only text, which Caddy does not decode.
+    let text = "xn--zzzzzzzz.test";
+    let remote = with(route(Scheme::Http, text, 3000), |options| {
+        options.allow_remote_upstream = true;
+        options.host_header = Some(text.into());
+    });
+    let routes = allowed
+        .iter()
+        .map(|name| (name.as_str(), local(3000)))
+        .chain([("api.a.test", remote)])
+        // Refused ones are in the state only if it was edited, and are left out.
+        .chain(refused.iter().map(|name| (name.as_str(), local(3000))))
+        .collect();
+    // The same labels as Zones, whose pages are served under them.
+    let as_zone = |name: &Hostname| name.as_str().replace(".a.test", ".test");
+    let added: Vec<_> = allowed.iter().chain(&refused).map(|n| as_zone(n)).collect();
+    let zones: Vec<_> = added
+        .iter()
+        .enumerate()
+        .map(|(index, zone)| {
+            let tls = [TlsMode::Internal, TlsMode::HttpOnly][index % 2];
+            (zone.as_str(), tls)
+        })
+        .chain([("a.test", TlsMode::Internal)])
+        .collect();
+    let file = render(&desired(&zones, routes));
+    assert_eq!(file.left_out.len(), refused.len());
+
+    let home = tempfile::tempdir().unwrap();
+    let caddyfile = home.path().join("Caddyfile");
+    let contents = format!("{{\n\tskip_install_trust\n}}\n{}", file.artifact.contents());
+    fs::write(&caddyfile, contents).unwrap();
+    let output = Command::new("timeout")
+        .args([
+            "60",
+            "caddy",
+            "validate",
+            "--adapter",
+            "caddyfile",
+            "--config",
+        ])
+        .arg(&caddyfile)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .output()
+        .expect("`caddy` must be installed for this test");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "{}",
+        log.lines().last().unwrap_or_default()
+    );
 }
 
 #[test]

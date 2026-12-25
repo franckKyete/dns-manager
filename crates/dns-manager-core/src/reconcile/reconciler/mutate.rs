@@ -28,7 +28,7 @@ pub struct Mutated {
     /// `false` if the request asked for what is already so. Nothing is saved then, unless an
     /// earlier save had failed.
     pub changed: bool,
-    /// Of the request, if it names one.
+    /// Of the request, if it names one: of a Route, or the name of a Zone.
     pub hostname: Option<Hostname>,
     /// The port that was reserved or released, or that a registration had reserved.
     pub port: Option<u16>,

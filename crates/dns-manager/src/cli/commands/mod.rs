@@ -14,3 +14,4 @@ pub mod status;
 pub mod teardown;
 pub mod unregister;
 pub mod version;
+pub mod zone;

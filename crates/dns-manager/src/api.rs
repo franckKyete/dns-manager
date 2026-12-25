@@ -5,6 +5,7 @@ use std::time::Duration;
 use dns_manager_core::domain::hostname::Hostname;
 use dns_manager_core::domain::route::Route;
 use dns_manager_core::domain::upstream::Scheme;
+use dns_manager_core::domain::zone::{TlsMode, ZoneSource};
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::reconcile::RouteState;
 use serde::de::DeserializeOwned;
@@ -17,6 +18,8 @@ pub const RELOAD: &str = "/v1/reload";
 pub const VERSION: &str = "/v1/version";
 /// The collection of Routes. One Route is at [`route`].
 pub const ROUTES: &str = "/v1/routes";
+/// The collection of Zones. One Zone is at [`zone`].
+pub const ZONES: &str = "/v1/zones";
 /// The port reservations. One of them is at [`port`].
 pub const PORTS: &str = "/v1/ports";
 
@@ -26,7 +29,9 @@ pub const DEFAULT_WAIT: Duration = Duration::from_secs(10);
 pub const MAX_WAIT: Duration = Duration::from_secs(50);
 
 /// What this daemon can do, for clients that have to work with several versions of it.
-pub const CAPABILITIES: &[&str] = &["doctor", "ports", "reload", "routes", "status", "version"];
+pub const CAPABILITIES: &[&str] = &[
+    "doctor", "ports", "reload", "routes", "status", "version", "zones",
+];
 
 /// The payload of [`VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +56,58 @@ pub struct ReloadReport {
 /// The path of one Route.
 pub fn route(hostname: &str) -> String {
     format!("{ROUTES}/{}", encode(hostname))
+}
+
+/// The path of one Zone.
+pub fn zone(name: &str) -> String {
+    format!("{ZONES}/{}", encode(name))
+}
+
+/// The body of a `PUT` of a Zone. Fields that are not known are ignored (FR-80).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneRequest {
+    /// `internal` if absent, as in `config.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsMode>,
+}
+
+/// One managed Zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneEntry {
+    pub name: Hostname,
+    pub tls: TlsMode,
+    pub source: ZoneSource,
+}
+
+/// The payload of a `GET` of [`ZONES`], sorted by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneList {
+    pub zones: Vec<ZoneEntry>,
+}
+
+/// The payload of a `PUT` of a Zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneReport {
+    #[serde(flatten)]
+    pub zone: ZoneEntry,
+    /// Whether the request changed anything.
+    pub changed: bool,
+    /// The revision of the Desired State after the request.
+    pub revision: u64,
+    /// Whether DNS and the proxy have applied the change.
+    pub applied: bool,
+}
+
+/// The payload of a `DELETE` of a Zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoneRemovalReport {
+    pub name: Hostname,
+    /// `false` if it was no Zone.
+    pub removed: bool,
+    /// The revision of the Desired State after the request.
+    pub revision: u64,
+    /// Whether DNS and the proxy have applied the change.
+    pub applied: bool,
 }
 
 /// The path of one port reservation.

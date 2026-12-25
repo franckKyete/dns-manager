@@ -161,6 +161,9 @@ pub struct SubsystemStatus {
     pub last_result: Option<ApplyResult>,
     /// Set exactly when `last_result` is a failure.
     pub last_error: Option<DaemonError>,
+    /// The revision that the failed apply was for, to tell whether a change was part of it. Set
+    /// exactly when `last_result` is a failure. `None` from an older daemon.
+    pub failed_revision: Option<u64>,
     /// The `ActiveState` that systemd reports for the unit. `None` when unknown.
     pub unit_state: Option<String>,
 }
@@ -427,6 +430,7 @@ impl StatusFacts {
         status.artifact_hash = Some(artifact_hash.into());
         status.last_result = Some(ApplyResult::Applied);
         status.last_error = None;
+        status.failed_revision = None;
     }
 
     /// Records that the host is not set up for `subsystem`, which therefore has nothing left to do
@@ -437,12 +441,20 @@ impl StatusFacts {
         status.artifact_hash = None;
         status.last_result = Some(ApplyResult::NotSetUp);
         status.last_error = None;
+        status.failed_revision = None;
         status.unit_state = None;
     }
 
     /// Records a failed apply. The applied revision stays what it was.
-    pub fn record_failed(&mut self, subsystem: SubsystemId, error: DaemonError, rolled_back: bool) {
+    pub fn record_failed(
+        &mut self,
+        subsystem: SubsystemId,
+        revision: u64,
+        error: DaemonError,
+        rolled_back: bool,
+    ) {
         let status = self.subsystems.get_mut(subsystem);
+        status.failed_revision = Some(revision);
         status.last_result = Some(if rolled_back {
             ApplyResult::RolledBack
         } else {
@@ -687,6 +699,7 @@ mod tests {
                     "dns": {
                         "applied_revision": 4,
                         "input_revision": null,
+                        "failed_revision": null,
                         "artifact_hash": "abc",
                         "last_result": "applied",
                         "last_error": null,
@@ -695,6 +708,7 @@ mod tests {
                     "proxy": {
                         "applied_revision": null,
                         "input_revision": null,
+                        "failed_revision": null,
                         "artifact_hash": null,
                         "last_result": null,
                         "last_error": null,
@@ -748,7 +762,7 @@ mod tests {
             let mut publisher = ready();
             publisher.update(|facts| {
                 facts.set_desired(5, [zone("a.test")]);
-                facts.record_failed(DNS, error(), rolled_back);
+                facts.record_failed(DNS, 5, error(), rolled_back);
             });
             let snapshot = latest(&publisher);
             let dns = &snapshot.subsystems.dns;
@@ -756,12 +770,14 @@ mod tests {
             assert_eq!(dns.artifact_hash.as_deref(), Some("abc"));
             assert_eq!(dns.last_result, Some(result));
             assert_eq!(dns.last_error, Some(error()));
+            assert_eq!(dns.failed_revision, Some(5));
             assert_eq!(snapshot.zones[0].dns, ZoneDnsState::Failed);
 
             publisher.update(|facts| facts.record_applied(DNS, 5, "def"));
             let snapshot = latest(&publisher);
             assert_eq!(snapshot.daemon.state, DaemonState::Ready);
             assert_eq!(snapshot.subsystems.dns.last_error, None);
+            assert_eq!(snapshot.subsystems.dns.failed_revision, None);
         }
     }
 
@@ -786,7 +802,7 @@ mod tests {
                 },
             ),
             (WarningId::ApplyFailed, DaemonState::Degraded, |facts| {
-                facts.record_failed(DNS, error(), true);
+                facts.record_failed(DNS, 4, error(), true);
             }),
             (WarningId::UnitNotActive, DaemonState::Degraded, |facts| {
                 facts.set_unit_state(DNS, Some("failed".into()));
@@ -902,7 +918,7 @@ mod tests {
         let mut publisher = ready();
         publisher.update(|facts| {
             facts.set_input_revision(SubsystemId::Proxy, 4);
-            facts.record_failed(SubsystemId::Proxy, error(), false);
+            facts.record_failed(SubsystemId::Proxy, 4, error(), false);
         });
         let json = serde_json::to_value(&*latest(&publisher)).unwrap();
         let old: Old = serde_json::from_value(json).unwrap();
@@ -940,7 +956,7 @@ mod tests {
                 facts.record_not_set_up(PROXY, 4);
             }),
             (ZoneProxyState::Failed, |facts| {
-                facts.record_failed(PROXY, error(), true);
+                facts.record_failed(PROXY, 4, error(), true);
             }),
             (ZoneProxyState::Failed, |facts| {
                 facts.record_applied(PROXY, 4, "def");

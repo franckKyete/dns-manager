@@ -31,6 +31,44 @@ pub fn managed_zones(
     stored.chain(configured).collect()
 }
 
+/// Where a managed Zone is declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZoneSource {
+    /// In `config.toml`.
+    Config,
+    /// Added at runtime with `zone add`, and kept in the state.
+    Runtime,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
+}
+
+/// One managed Zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedZone {
+    pub tls: TlsMode,
+    pub source: ZoneSource,
+}
+
+/// Like [`managed_zones`], with where each Zone comes from. A Zone that is in both is that of
+/// `config.toml`.
+pub fn zones_with_sources(
+    configured: &[ZoneConfig],
+    stored: &BTreeMap<Hostname, ZoneRecord>,
+) -> BTreeMap<Hostname, ManagedZone> {
+    let managed = |source| move |tls| ManagedZone { tls, source };
+    let runtime = managed(ZoneSource::Runtime);
+    let config = managed(ZoneSource::Config);
+    let stored = stored
+        .iter()
+        .map(|(name, zone)| (name.clone(), runtime(zone.tls)));
+    let configured = configured
+        .iter()
+        .map(|zone| (zone.name.clone(), config(zone.tls)));
+    stored.chain(configured).collect()
+}
+
 /// Hosts that the daemon owns in every Zone (ADR-0008).
 pub const RESERVED_LABELS: [&str; 2] = ["ca", "status"];
 
@@ -96,8 +134,14 @@ mod tests {
             };
             (name(zone), record)
         });
+        let stored = BTreeMap::from(stored);
+        let sources = zones_with_sources(&configured, &stored);
         assert_eq!(
-            managed_zones(&configured, &stored.into())
+            sources.values().map(|zone| zone.source).collect::<Vec<_>>(),
+            [ZoneSource::Runtime, ZoneSource::Config, ZoneSource::Config]
+        );
+        assert_eq!(
+            managed_zones(&configured, &stored)
                 .into_iter()
                 .collect::<Vec<_>>(),
             [

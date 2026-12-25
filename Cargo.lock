@@ -520,6 +520,7 @@ dependencies = [
  "humantime-serde",
  "hyper",
  "hyper-util",
+ "idna",
  "netlink-packet-route",
  "proptest",
  "rtnetlink",

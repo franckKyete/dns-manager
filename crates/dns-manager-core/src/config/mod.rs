@@ -9,3 +9,4 @@ pub use model::{
     AccessConfig, Config, DaemonConfig, DnsConfig, LifecycleConfig, LogLevel, NetworkConfig,
     Upstreams, ZoneConfig,
 };
+pub(crate) use validate::MAX_ZONE_NAME;

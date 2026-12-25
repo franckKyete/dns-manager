@@ -673,7 +673,7 @@ async fn applying_the_same_revision_again_is_no_fault() {
     // The run ended, and dnsmasq did not come up.
     host.facts(|facts| {
         let error = DaemonError::new(ErrorCode::ApplyFailed, "bad option");
-        facts.record_failed(DNS, error, false);
+        facts.record_failed(DNS, 4, error, false);
     });
     host.unit(units::DNSMASQ, "loaded", "failed", true);
     let report = host.report().await;
@@ -824,7 +824,7 @@ async fn a_drop_in_that_differs_from_the_applied_one() {
 
     host.facts(|facts| {
         let error = DaemonError::new(ErrorCode::ApplyFailed, "bad option");
-        facts.record_failed(DNS, error, false);
+        facts.record_failed(DNS, 4, error, false);
     });
     let check = host.check("dropin-hash").await;
     assert_check(&check, Fail, "could not be restored", "`state` check");
@@ -888,7 +888,7 @@ async fn wrong_answers_are_expected_until_the_revision_is_applied() {
     assert_check(&check, Warn, "got Refused", "again");
     host.facts(|facts| {
         let error = DaemonError::new(ErrorCode::ApplyFailed, "bad option");
-        facts.record_failed(DNS, error, true);
+        facts.record_failed(DNS, 4, error, true);
     });
     let check = host.check("dns-answers").await;
     assert_check(&check, Fail, "got Refused", "`state` check");
@@ -924,7 +924,7 @@ async fn state() {
         facts.clear(OwnerWarning::StateRecovered);
         facts.clear(OwnerWarning::StateNotSaved);
         let error = DaemonError::new(ErrorCode::ApplyFailed, "bad option").with_hint("fix it");
-        facts.record_failed(DNS, error, true);
+        facts.record_failed(DNS, 4, error, true);
     });
     let check = host.check("state").await;
     let summary = "revision 5 is not applied: the last apply failed: bad option";
@@ -1282,7 +1282,7 @@ async fn a_failed_apply_of_the_caddy_file_is_reported() {
     host.facts(|facts| {
         let error = DaemonError::new(ErrorCode::ApplyFailed, "address already in use")
             .with_hint("look at port 80");
-        facts.record_failed(PROXY, error, true);
+        facts.record_failed(PROXY, 4, error, true);
     });
     let report = host.report().await;
     let check = find(&report, "caddy-import");

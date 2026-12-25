@@ -6,12 +6,14 @@ mod routes;
 #[cfg(test)]
 mod tests;
 pub mod upstream;
+mod zones;
 
 use std::collections::BTreeSet;
 
 use crate::config::Config;
 use crate::domain::hostname::Hostname;
 use crate::domain::upstream::Upstream;
+use crate::domain::zone::TlsMode;
 use crate::error::Result;
 pub use crate::proxy::collisions::UserSites;
 use crate::state::State;
@@ -35,6 +37,14 @@ pub enum Request {
     Register(Registration),
     /// The hostname, as given.
     Unregister(String),
+    /// Adds a Zone at runtime, or changes how one that was added so is served. For administrators.
+    AddZone {
+        /// As given.
+        name: String,
+        tls: TlsMode,
+    },
+    /// Removes a Zone that was added at runtime, by its name as given. For administrators.
+    RemoveZone(String),
     /// Reserve a port, for the hostname if one is given.
     AllocatePort {
         hostname: Option<String>,
@@ -50,7 +60,10 @@ impl Request {
         match self {
             Self::Register(registration) => registration.allocate_port,
             Self::AllocatePort { .. } => true,
-            Self::Unregister(_) | Self::ReleasePort(_) => false,
+            Self::Unregister(_)
+            | Self::ReleasePort(_)
+            | Self::AddZone { .. }
+            | Self::RemoveZone(_) => false,
         }
     }
 }
@@ -114,7 +127,7 @@ pub struct Context<'a> {
 /// The result of a request that is allowed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
-    /// The hostname of the request, parsed, if it has one.
+    /// The hostname of the request, or the name of its Zone, parsed, if it has one.
     pub hostname: Option<Hostname>,
     /// The port that was reserved or released, or that a registration had reserved.
     pub port: Option<u16>,
@@ -127,6 +140,8 @@ pub fn apply(state: &State, context: &Context<'_>, request: &Request) -> Result<
     match request {
         Request::Register(registration) => routes::register(state, context, registration),
         Request::Unregister(hostname) => routes::unregister(state, context, hostname),
+        Request::AddZone { name, tls } => zones::add(state, context, name, *tls),
+        Request::RemoveZone(name) => zones::remove(state, context, name),
         Request::AllocatePort { hostname, label } => {
             ports::allocate(state, context, hostname.as_deref(), label.as_deref())
         }

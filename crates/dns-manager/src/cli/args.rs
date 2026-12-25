@@ -30,6 +30,8 @@ pub enum Command {
     List(ListArgs),
     /// Show one Route
     Get(GetArgs),
+    /// Add, remove, and list Zones
+    Zone(ZoneArgs),
     /// Reserve ports for apps, or release them
     Port(PortArgs),
     /// Show the state of the daemon, its zones, and its subsystems
@@ -212,6 +214,48 @@ pub struct PortAllocateArgs {
 pub struct PortReleaseArgs {
     #[arg(value_parser = clap::value_parser!(u16).range(1..))]
     pub port: u16,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ZoneArgs {
+    #[command(subcommand)]
+    pub command: ZoneCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ZoneCommand {
+    /// Add a Zone, or change how an added one is served (administrators only)
+    Add(ZoneAddArgs),
+    /// Stop managing an added Zone; its Routes are kept (administrators only)
+    Remove(ZoneRemoveArgs),
+    /// List the Zones and where each comes from
+    List(OutputArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ZoneAddArgs {
+    /// Base domain, for example `myapp.test`
+    pub name: String,
+    /// `internal` serves HTTPS with certificates of the local authority, `http-only` plain HTTP
+    /// [default: internal]
+    #[arg(long, value_name = "MODE", value_parser = ["internal", "http-only"])]
+    pub tls: Option<String>,
+    #[command(flatten)]
+    pub wait: WaitArgs,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ZoneRemoveArgs {
+    /// Name of the Zone
+    pub name: String,
+    #[command(flatten)]
+    pub wait: WaitArgs,
     /// Print the result as JSON
     #[arg(long)]
     pub json: bool,

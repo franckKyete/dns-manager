@@ -4,7 +4,7 @@ use serde_json::Map;
 
 use super::upstream::{self, Site};
 use super::{Context, DEFAULT_LABEL, Outcome, Registration, ports};
-use crate::domain::hostname::Hostname;
+use crate::domain::hostname::{Hostname, HostnameError};
 use crate::domain::route::{Owner, Route, RouteOptions};
 use crate::domain::upstream::Upstream;
 use crate::domain::zone::{is_reserved, managed_zones, zone_of};
@@ -22,6 +22,7 @@ pub(super) fn register(
     request: &Registration,
 ) -> Result<Outcome> {
     let hostname = parse(&request.hostname)?;
+    hostname.check_idna().map_err(invalid_hostname)?;
     let zones = managed_zones(&context.config.zones, &state.zones);
     let Some((_, tls)) = zone_of(&hostname, &zones) else {
         let message = format!("`{hostname}` is in no managed Zone");
@@ -226,13 +227,15 @@ fn unchanged(hostname: Hostname, port: Option<u16>) -> Outcome {
 }
 
 pub(super) fn parse(hostname: &str) -> Result<Hostname> {
-    hostname.parse().map_err(|reason| {
-        // The name is not repeated: it may hold anything.
-        DaemonError::new(
-            ErrorCode::InvalidHostname,
-            format!("invalid hostname: {reason}"),
-        )
-    })
+    hostname.parse().map_err(invalid_hostname)
+}
+
+/// The name is not repeated: it may hold anything.
+fn invalid_hostname(reason: HostnameError) -> DaemonError {
+    DaemonError::new(
+        ErrorCode::InvalidHostname,
+        format!("invalid hostname: {reason}"),
+    )
 }
 
 pub(super) fn owner_label(label: Option<&str>) -> Result<&str> {

@@ -196,6 +196,8 @@ pub(super) async fn change(
         let (action, hostname) = match &request {
             Request::Register(registration) => ("register", registration.hostname.clone()),
             Request::Unregister(hostname) => ("unregister", hostname.clone()),
+            // Those about Zones are saved in `zones`.
+            Request::AddZone { name, .. } | Request::RemoveZone(name) => ("zone", name.clone()),
             Request::AllocatePort { hostname, .. } => {
                 ("port allocate", hostname.clone().unwrap_or_default())
             }

@@ -1,4 +1,4 @@
-//! The rules of `register` and `unregister`, on a state in memory.
+//! The rules of the registry, on a state in memory.
 
 use serde_json::Map;
 
@@ -6,6 +6,7 @@ use super::*;
 use crate::domain::route::Route;
 use crate::domain::upstream::Scheme;
 use crate::error::ErrorCode;
+use crate::state::ZoneRecord;
 
 const ALICE: Caller = Caller {
     uid: 1000,
@@ -794,4 +795,143 @@ fn a_user_holds_at_most_64_reservations_without_a_route() {
     // Others still get theirs, and a reservation that comes with a Route does not count.
     registry.port(BOB, &allocate(None)).unwrap();
     registry.register(ALICE, &allocating("api.a.test")).unwrap();
+}
+
+fn add_zone(registry: &mut Registry, name: &str, tls: TlsMode) -> Result<bool> {
+    let name = name.into();
+    registry.apply(ROOT, &Request::AddZone { name, tls })
+}
+
+fn remove_zone(registry: &mut Registry, name: &str) -> Result<bool> {
+    registry.apply(ROOT, &Request::RemoveZone(name.into()))
+}
+
+#[test]
+fn only_an_admin_adds_and_removes_zones() {
+    let mut registry = Registry::new();
+    for request in [
+        Request::AddZone {
+            name: "new.test".into(),
+            tls: TlsMode::Internal,
+        },
+        Request::RemoveZone("new.test".into()),
+    ] {
+        let error = registry.apply(ALICE, &request).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Forbidden);
+    }
+    assert!(registry.state.zones.is_empty());
+}
+
+#[test]
+fn an_added_zone_takes_routes_until_it_is_removed() {
+    let mut registry = Registry::new();
+    assert!(add_zone(&mut registry, "New.Test", TlsMode::Internal).unwrap());
+    assert!(!add_zone(&mut registry, "new.test", TlsMode::Internal).unwrap());
+    registry
+        .register(ALICE, &registration("api.new.test"))
+        .unwrap();
+
+    // Another mode changes it, and what a later version stored stays.
+    let zone = registry.state.zones.values_mut().next().unwrap();
+    zone.extra.insert("later".into(), 1.into());
+    assert!(add_zone(&mut registry, "new.test", TlsMode::HttpOnly).unwrap());
+    let zone = registry.state.zones.values().next().unwrap();
+    assert_eq!(
+        (zone.tls, &zone.extra["later"]),
+        (TlsMode::HttpOnly, &1.into())
+    );
+
+    assert!(remove_zone(&mut registry, "new.test").unwrap());
+    assert!(!remove_zone(&mut registry, "new.test").unwrap());
+    assert!(registry.state.zones.is_empty());
+    // The Route stays.
+    assert_eq!(registry.state.routes.len(), 1);
+    let error = registry.register(ALICE, &registration("api.new.test"));
+    assert_eq!(error.unwrap_err().code, ErrorCode::ZoneNotManaged);
+}
+
+#[test]
+fn a_zone_of_config_toml_is_left_to_the_file() {
+    let mut registry = Registry::new();
+    let error = remove_zone(&mut registry, "A.test").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.hint.unwrap().contains("config.toml"));
+
+    // Adding it as it is declared is already so. Anything else would have no effect.
+    assert!(!add_zone(&mut registry, "a.test", TlsMode::Internal).unwrap());
+    let error = add_zone(&mut registry, "a.test", TlsMode::HttpOnly).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.hint.unwrap().contains("config.toml"));
+    assert!(registry.state.zones.is_empty());
+
+    // Also if the state holds the name too, from before the file did.
+    let record = ZoneRecord {
+        tls: TlsMode::HttpOnly,
+        settings: Map::new(),
+        extra: Map::new(),
+    };
+    let name = "a.test".parse().unwrap();
+    registry.state.zones.insert(name, record);
+    let error = remove_zone(&mut registry, "a.test").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(registry.state.zones.len(), 1);
+}
+
+#[test]
+fn a_zone_needs_a_valid_name_that_is_not_the_daemons() {
+    let mut registry = Registry::new();
+    let long = format!("{}test", "abcdefg.".repeat(31));
+    for (name, code) in [
+        ("test", ErrorCode::InvalidHostname),
+        ("a_b.test", ErrorCode::InvalidHostname),
+        (long.as_str(), ErrorCode::InvalidHostname),
+        ("ca.a.test", ErrorCode::NameReserved),
+        ("status.a.test", ErrorCode::NameReserved),
+        ("dns-manager.invalid", ErrorCode::NameReserved),
+    ] {
+        let error = add_zone(&mut registry, name, TlsMode::Internal).unwrap_err();
+        assert_eq!(error.code, code, "{name}");
+    }
+    // One Zone may be inside another.
+    assert!(add_zone(&mut registry, "deep.a.test", TlsMode::HttpOnly).unwrap());
+}
+
+/// As with an edit of config.toml, the Zone is added, and the Route is then left out when the
+/// Caddy file is rendered.
+#[test]
+fn a_zone_may_make_a_stored_route_a_reserved_host() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("ca.b.a.test"))
+        .unwrap();
+    assert!(add_zone(&mut registry, "b.a.test", TlsMode::Internal).unwrap());
+    let error = registry.register(ALICE, &registration("ca.b.a.test"));
+    assert_eq!(error.unwrap_err().code, ErrorCode::NameReserved);
+    assert!(registry.unregister(ALICE, "ca.b.a.test").unwrap());
+}
+
+#[test]
+fn a_name_that_caddy_cannot_load_is_refused() {
+    let mut registry = Registry::new();
+    for name in ["xn--zzzzzzzz.a.test", "api.xn--zzzzzzzz.a.test"] {
+        let error = registry.register(ALICE, &registration(name));
+        assert_eq!(
+            error.unwrap_err().code,
+            ErrorCode::InvalidHostname,
+            "{name}"
+        );
+    }
+    let error = add_zone(&mut registry, "xn--zzzzzzzz.test", TlsMode::Internal);
+    assert_eq!(error.unwrap_err().code, ErrorCode::InvalidHostname);
+    assert!(add_zone(&mut registry, "xn--mnchen-3ya.test", TlsMode::Internal).unwrap());
+    assert!(registry.state.routes.is_empty());
+}
+
+#[test]
+fn an_added_zone_stays_addable_after_its_name_became_a_reserved_host() {
+    let mut registry = Registry::new();
+    assert!(add_zone(&mut registry, "ca.new.test", TlsMode::Internal).unwrap());
+    assert!(add_zone(&mut registry, "new.test", TlsMode::Internal).unwrap());
+    assert!(!add_zone(&mut registry, "ca.new.test", TlsMode::Internal).unwrap());
+    assert!(add_zone(&mut registry, "ca.new.test", TlsMode::HttpOnly).unwrap());
 }
