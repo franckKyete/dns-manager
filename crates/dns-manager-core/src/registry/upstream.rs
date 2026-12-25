@@ -69,8 +69,7 @@ pub fn check(
             "the unspecified and multicast addresses are no Upstream",
         ));
     }
-    let own = advertised_address.map(|own| own.to_canonical());
-    let this_host = reach == Reach::Loopback || host.address().is_some_and(|a| Some(a) == own);
+    let this_host = is_this_host(&host, advertised_address);
     let comes_back = header.as_ref().is_none_or(|header| site.serves(header));
     if this_host && CADDY_PORTS.contains(&upstream.port) && comes_back {
         let message = format!(
@@ -89,6 +88,17 @@ pub fn check(
         );
     }
     Ok(())
+}
+
+/// Whether an Upstream is on this host, so that its port is one of the ports here.
+pub(super) fn on_this_host(upstream: &Upstream, advertised_address: Option<IpAddr>) -> bool {
+    let host = upstream.host.parse::<UpstreamHost>();
+    host.is_ok_and(|host| is_this_host(&host, advertised_address))
+}
+
+fn is_this_host(host: &UpstreamHost, advertised_address: Option<IpAddr>) -> bool {
+    let own = advertised_address.map(|own| own.to_canonical());
+    reach(host) == Reach::Loopback || host.address().is_some_and(|a| Some(a) == own)
 }
 
 fn invalid(message: impl Into<String>) -> DaemonError {

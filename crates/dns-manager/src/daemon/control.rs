@@ -38,6 +38,7 @@ use tokio_util::task::TaskTracker;
 
 use super::access::{Access, LOOKUP_TIMEOUT, Role};
 use super::doctor::SharedDoctor;
+use super::ports;
 use super::reload::Reloader;
 use super::routes;
 use crate::api::{self, VersionReport};
@@ -282,7 +283,8 @@ impl Api {
             .route(api::DOCTOR, get(doctor))
             .route(api::RELOAD, post(reload))
             .route(api::VERSION, get(version))
-            .merge(routes::router());
+            .merge(routes::router())
+            .merge(ports::router());
         guarded(routes, self.access.clone()).with_state(self)
     }
 }
@@ -393,7 +395,9 @@ fn http_status(code: ErrorCode) -> StatusCode {
         ErrorCode::AlreadyRunning
         | ErrorCode::NameTaken
         | ErrorCode::NameReserved
-        | ErrorCode::SiteConflict => StatusCode::CONFLICT,
+        | ErrorCode::SiteConflict
+        | ErrorCode::PortConflict
+        | ErrorCode::PortUnavailable => StatusCode::CONFLICT,
         ErrorCode::InvalidConfig => StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::DaemonUnreachable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,

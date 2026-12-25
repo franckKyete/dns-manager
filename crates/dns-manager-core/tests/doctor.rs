@@ -94,6 +94,10 @@ impl NetworkSource for Network {
     async fn capture(&self) -> Result<NetworkSnapshot> {
         Ok(self.0.clone())
     }
+
+    async fn listening_ports(&self) -> Result<std::collections::BTreeSet<u16>> {
+        Ok(std::collections::BTreeSet::new())
+    }
 }
 
 /// A machine with these addresses.

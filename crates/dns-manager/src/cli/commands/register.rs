@@ -28,15 +28,18 @@ fn send(args: &RegisterArgs, paths: &Paths) -> Result<client::Reply> {
 
 fn request(args: &RegisterArgs) -> Result<RegisterRequest> {
     let upstream = match (&args.upstream, args.port) {
-        (Some(url), _) => upstream(url)?,
-        (None, port) => UpstreamRequest {
+        (Some(url), _) => Some(upstream(url)?),
+        (None, Some(port)) => Some(UpstreamRequest {
             scheme: Scheme::Http,
             host: "localhost".into(),
-            port: port.ok_or_else(|| invalid("an Upstream is missing"))?,
-        },
+            port,
+        }),
+        (None, None) if args.allocate_port => None,
+        (None, None) => return Err(invalid("an Upstream is missing")),
     };
     Ok(RegisterRequest {
-        upstream: Some(upstream),
+        upstream,
+        allocate_port: args.allocate_port,
         label: args.label.clone(),
         wildcard: args.wildcard,
         insecure_upstream_tls: args.insecure_upstream_tls,
@@ -133,7 +136,10 @@ fn describe(route: &RouteReport) -> String {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+    use crate::cli::args::{Cli, Command};
 
     #[test]
     fn an_upstream_url_has_a_scheme_a_host_and_a_port() {
@@ -172,5 +178,20 @@ mod tests {
                 "{url}"
             );
         }
+    }
+
+    #[test]
+    fn an_allocated_port_replaces_the_upstream() {
+        let parse = |args: &[&str]| {
+            let line = ["dns-manager", "register", "a.test"].iter().chain(args);
+            Cli::try_parse_from(line)
+        };
+        let Command::Register(args) = parse(&["--allocate-port"]).unwrap().command else {
+            panic!("not register");
+        };
+        let request = request(&args).unwrap();
+        assert_eq!((request.upstream, request.allocate_port), (None, true));
+        assert!(parse(&["--allocate-port", "--port", "3005"]).is_err());
+        assert!(parse(&[]).is_err());
     }
 }

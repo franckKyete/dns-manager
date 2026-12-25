@@ -183,6 +183,10 @@ impl NetworkSource for Network {
     async fn capture(&self) -> Result<NetworkSnapshot> {
         self.0.lock().unwrap().clone()
     }
+
+    async fn listening_ports(&self) -> Result<std::collections::BTreeSet<u16>> {
+        Ok(std::collections::BTreeSet::new())
+    }
 }
 
 /// One network card with the default route. Without a LAN if `address` is loopback.

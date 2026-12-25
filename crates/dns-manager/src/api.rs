@@ -17,6 +17,8 @@ pub const RELOAD: &str = "/v1/reload";
 pub const VERSION: &str = "/v1/version";
 /// The collection of Routes. One Route is at [`route`].
 pub const ROUTES: &str = "/v1/routes";
+/// The port reservations. One of them is at [`port`].
+pub const PORTS: &str = "/v1/ports";
 
 /// How long a change waits to be applied, unless the request says otherwise.
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(10);
@@ -24,7 +26,7 @@ pub const DEFAULT_WAIT: Duration = Duration::from_secs(10);
 pub const MAX_WAIT: Duration = Duration::from_secs(50);
 
 /// What this daemon can do, for clients that have to work with several versions of it.
-pub const CAPABILITIES: &[&str] = &["doctor", "reload", "routes", "status", "version"];
+pub const CAPABILITIES: &[&str] = &["doctor", "ports", "reload", "routes", "status", "version"];
 
 /// The payload of [`VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,11 @@ pub struct ReloadReport {
 /// The path of one Route.
 pub fn route(hostname: &str) -> String {
     format!("{ROUTES}/{}", encode(hostname))
+}
+
+/// The path of one port reservation.
+pub fn port(port: u16) -> String {
+    format!("{PORTS}/{port}")
 }
 
 /// Escapes everything that could change the meaning of a URL.
@@ -103,6 +110,9 @@ impl WaitParams {
 #[serde(default)]
 pub struct RegisterRequest {
     pub upstream: Option<UpstreamRequest>,
+    /// Instead of `upstream`: reserve a port, and send to it on this host.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allocate_port: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub wildcard: bool,
@@ -169,6 +179,38 @@ pub struct UnregisterReport {
     pub removed: bool,
     /// Caddy no longer serves the name.
     pub applied: bool,
+}
+
+/// The body of a `POST` to [`PORTS`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortRequest {
+    /// The name the port is for. It gets the same port again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// The payload of a `POST` to [`PORTS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortReport {
+    /// Reserved. Nothing listens on it until the app of the caller does.
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<Hostname>,
+    /// Of the Desired State after the request.
+    pub revision: u64,
+}
+
+/// The payload of a `DELETE` of a port reservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortReleaseReport {
+    pub port: u16,
+    /// Of the Desired State after the request.
+    pub revision: u64,
+    /// `false` if the port was not reserved.
+    pub released: bool,
 }
 
 /// The envelope of a successful result.

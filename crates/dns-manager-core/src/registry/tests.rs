@@ -29,6 +29,7 @@ struct Registry {
     config: Config,
     state: State,
     user_sites: UserSites,
+    listening: BTreeSet<u16>,
 }
 
 fn upstream(host: &str, port: u16) -> Upstream {
@@ -58,6 +59,7 @@ impl Registry {
             config: crate::config::parse(config).unwrap(),
             state,
             user_sites: UserSites::default(),
+            listening: BTreeSet::new(),
         }
     }
 
@@ -69,6 +71,7 @@ impl Registry {
             user_sites: &self.user_sites,
             revision: self.state.revision + 1,
             now: Timestamp::now(),
+            listening: &self.listening,
         };
         let outcome = apply(&self.state, &context, request)?;
         let changed = outcome.state.is_some();
@@ -542,4 +545,253 @@ fn a_route_of_a_removed_zone_can_still_be_unregistered() {
         .unwrap();
     registry.config.zones.clear();
     assert_eq!(registry.unregister(ALICE, "api.a.test"), Ok(true));
+}
+
+fn allocate(hostname: Option<&str>) -> Request {
+    Request::AllocatePort {
+        hostname: hostname.map(Into::into),
+        label: None,
+    }
+}
+
+fn allocating(hostname: &str) -> Registration {
+    Registration {
+        allocate_port: true,
+        ..Registration::new(hostname, upstream("localhost", 0))
+    }
+}
+
+fn on_port(hostname: &str, port: u16) -> Registration {
+    Registration::new(hostname, upstream("localhost", port))
+}
+
+impl Registry {
+    /// The port that the request reserved, released, or kept.
+    fn port(&mut self, caller: Caller, request: &Request) -> Result<u16> {
+        let context = Context {
+            config: &self.config,
+            caller,
+            user_sites: &self.user_sites,
+            revision: self.state.revision + 1,
+            now: Timestamp::now(),
+            listening: &self.listening,
+        };
+        let outcome = apply(&self.state, &context, request)?;
+        if let Some(state) = outcome.state {
+            self.state = state;
+            self.state.revision = context.revision;
+        }
+        Ok(outcome.port.expect("a port"))
+    }
+
+    fn reserved(&self) -> Vec<u16> {
+        self.state.port_allocations.keys().copied().collect()
+    }
+}
+
+#[test]
+fn the_same_owner_and_name_get_the_same_port_again() {
+    let mut registry = Registry::new();
+    let request = allocate(Some("api.a.test"));
+    let port = registry.port(ALICE, &request).unwrap();
+    assert!((3000..=3999).contains(&port));
+    // Also while the app of the Owner listens on it.
+    registry.listening.insert(port);
+    assert_eq!(registry.port(ALICE, &request).unwrap(), port);
+    assert_eq!(registry.reserved(), [port]);
+    assert_ne!(registry.port(BOB, &request).unwrap(), port);
+
+    // The place to start from comes from the name alone.
+    let mut other = Registry::new();
+    assert_eq!(other.port(BOB, &request).unwrap(), port);
+}
+
+#[test]
+fn a_port_in_use_reserved_or_excluded_is_never_handed_out() {
+    let mut registry = Registry::new();
+    registry.config.ports.range = [4000, 4005];
+    registry.config.ports.reserved = vec![4000];
+    registry.listening.insert(4001);
+    registry
+        .register(ALICE, &on_port("web.a.test", 4002))
+        .unwrap();
+    // A port of another machine is free here.
+    let mut elsewhere = remote("nas.a.test");
+    elsewhere.upstream.port = 4003;
+    registry
+        .register(
+            ADMIN_ALICE,
+            &Registration {
+                allow_remote_upstream: true,
+                ..elsewhere
+            },
+        )
+        .unwrap();
+    let ports: Vec<u16> = (0..3)
+        .map(|_| registry.port(ALICE, &allocate(None)).unwrap())
+        .collect();
+    assert_eq!(ports, [4003, 4004, 4005]);
+    let error = registry.port(ALICE, &allocate(None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PortUnavailable);
+    let full = registry.refused(ALICE, &allocating("api.a.test"));
+    assert_eq!(full, ErrorCode::PortUnavailable);
+}
+
+#[test]
+fn a_registration_reserves_its_port_and_the_last_route_releases_it() {
+    let mut registry = Registry::new();
+    let port = registry
+        .port(ALICE, &Request::Register(allocating("api.a.test")))
+        .unwrap();
+    let route = registry.route("api.a.test");
+    assert_eq!(
+        (route.upstream.host.as_str(), route.upstream.port),
+        ("localhost", port)
+    );
+    let id = route.id;
+    assert_eq!(registry.state.port_allocations[&port].route_id, Some(id));
+    // Again: nothing changes.
+    assert!(!registry.register(ALICE, &allocating("api.a.test")).unwrap());
+
+    // Another Route of anyone may send to the port as well, and then holds it.
+    registry
+        .register(ALICE, &on_port("web.a.test", port))
+        .unwrap();
+    registry.unregister(ALICE, "api.a.test").unwrap();
+    let held = registry.state.port_allocations[&port].route_id;
+    assert_eq!(held, Some(registry.route("web.a.test").id));
+    registry
+        .register(ALICE, &on_port("web.a.test", 5000))
+        .unwrap();
+    assert!(registry.reserved().is_empty());
+}
+
+#[test]
+fn a_port_of_another_owner_is_refused() {
+    let mut registry = Registry::new();
+    let port = registry.port(ALICE, &allocate(None)).unwrap();
+    let request = on_port("api.a.test", port);
+    assert_eq!(registry.refused(BOB, &request), ErrorCode::PortConflict);
+    let other_label = Registration {
+        label: Some("ci".into()),
+        ..request.clone()
+    };
+    assert_eq!(
+        registry.refused(ALICE, &other_label),
+        ErrorCode::PortConflict
+    );
+    // Two Routes share it: the Owner's, and after that no new reservation gets in the way.
+    registry.register(ALICE, &request).unwrap();
+    registry
+        .register(ALICE, &on_port("web.a.test", port))
+        .unwrap();
+    assert!(registry.state.port_allocations[&port].route_id.is_some());
+
+    // Routes of two Owners share a port that nobody reserved.
+    registry
+        .register(ALICE, &on_port("one.a.test", 5000))
+        .unwrap();
+    registry
+        .register(BOB, &on_port("two.a.test", 5000))
+        .unwrap();
+}
+
+#[test]
+fn a_name_keeps_the_reserved_port_it_already_uses() {
+    let mut registry = Registry::new();
+    let port = registry.port(ALICE, &allocate(None)).unwrap();
+    registry
+        .register(ALICE, &on_port("api.a.test", port))
+        .unwrap();
+    assert!(!registry.register(ALICE, &allocating("api.a.test")).unwrap());
+}
+
+#[test]
+fn a_port_is_released_by_its_user_or_an_admin_once_no_route_uses_it() {
+    let mut registry = Registry::new();
+    let port = registry.port(ALICE, &allocate(None)).unwrap();
+    let release = Request::ReleasePort(port);
+    let code = |result: Result<u16>| result.unwrap_err().code;
+    assert_eq!(code(registry.port(BOB, &release)), ErrorCode::Forbidden);
+    registry
+        .register(ALICE, &on_port("api.a.test", port))
+        .unwrap();
+    assert_eq!(code(registry.port(ROOT, &release)), ErrorCode::PortConflict);
+    registry.unregister(ALICE, "api.a.test").unwrap();
+
+    let port = registry.port(ALICE, &allocate(None)).unwrap();
+    registry.port(ROOT, &Request::ReleasePort(port)).unwrap();
+    assert!(registry.reserved().is_empty());
+    // Not reserved: nothing to do.
+    assert!(!registry.apply(BOB, &release).unwrap());
+}
+
+#[test]
+fn only_unused_reservations_older_than_an_hour_are_released() {
+    let mut registry = Registry::new();
+    let unused = registry.port(ALICE, &allocate(None)).unwrap();
+    let used = registry
+        .port(ALICE, &Request::Register(allocating("api.a.test")))
+        .unwrap();
+    let now = Timestamp::now();
+    let nothing = BTreeSet::new();
+    assert_eq!(release_unused(&registry.state, now, &nothing), None);
+
+    let long_ago = serde_json::from_value("2026-01-01T00:00:00Z".into()).unwrap();
+    for allocation in registry.state.port_allocations.values_mut() {
+        allocation.created_at = long_ago;
+    }
+    let listened = BTreeSet::from([unused]);
+    assert_eq!(release_unused(&registry.state, now, &listened), None);
+    let state = release_unused(&registry.state, now, &nothing).unwrap();
+    let kept: Vec<u16> = state.port_allocations.into_keys().collect();
+    assert_eq!(kept, [used]);
+}
+
+#[test]
+fn allocate_and_register_agree_on_the_port_of_a_name() {
+    let mut registry = Registry::new();
+    let other = registry.port(ALICE, &allocate(None)).unwrap();
+    registry
+        .register(ALICE, &on_port("api.a.test", other))
+        .unwrap();
+    let named = registry.port(ALICE, &allocate(Some("api.a.test"))).unwrap();
+    assert_ne!(named, other);
+    let request = Request::Register(allocating("api.a.test"));
+    assert_eq!(registry.port(ALICE, &request).unwrap(), named);
+    assert_eq!(registry.route("api.a.test").upstream.port, named);
+}
+
+#[test]
+fn an_override_takes_the_reservation_that_only_its_route_used() {
+    let mut registry = Registry::new();
+    let port = registry
+        .port(ALICE, &Request::Register(allocating("api.a.test")))
+        .unwrap();
+    let request = Registration {
+        override_owner: true,
+        ..on_port("api.a.test", port)
+    };
+    registry
+        .register(ALICE, &on_port("web.a.test", port))
+        .unwrap();
+    // Another Route of the Owner still uses it.
+    assert_eq!(registry.refused(ROOT, &request), ErrorCode::PortConflict);
+    registry.unregister(ALICE, "web.a.test").unwrap();
+    registry.register(ROOT, &request).unwrap();
+    assert!(registry.reserved().is_empty());
+}
+
+#[test]
+fn a_user_holds_at_most_64_reservations_without_a_route() {
+    let mut registry = Registry::new();
+    for _ in 0..64 {
+        registry.port(ALICE, &allocate(None)).unwrap();
+    }
+    let error = registry.port(ALICE, &allocate(None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PortUnavailable);
+    assert!(error.hint.unwrap().contains("port release"));
+    // Others still get theirs, and a reservation that comes with a Route does not count.
+    registry.port(BOB, &allocate(None)).unwrap();
+    registry.register(ALICE, &allocating("api.a.test")).unwrap();
 }
