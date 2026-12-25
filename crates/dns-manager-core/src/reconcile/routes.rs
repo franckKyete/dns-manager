@@ -1,6 +1,6 @@
 //! What became of the stored Routes: a read model next to the status (ADR-0011).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -12,10 +12,15 @@ use crate::domain::route::Route;
 use crate::error::DaemonError;
 
 /// The Routes at one moment.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Routes {
     /// One entry for every stored Route.
     pub routes: BTreeMap<Hostname, RouteStatus>,
+    /// The stored Routes themselves, with the same keys.
+    pub stored: BTreeMap<Hostname, Route>,
+    /// The hostnames that the proxy was last seen to serve, whether or not they are still stored.
+    /// Empty after a restart of the daemon until a run succeeds.
+    pub live: BTreeSet<Hostname>,
     /// The last run of the proxy that finished, since the daemon started. A removed Route has no
     /// entry, so this is how to tell whether its removal is applied.
     pub last_run: Option<LastRun>,
@@ -54,6 +59,8 @@ pub struct LastRun {
     pub revision: u64,
     /// `None` if it succeeded, whether or not it left Routes out.
     pub error: Option<DaemonError>,
+    /// The service was seen not to run after a failed run, so it serves no Route at all.
+    pub stopped: bool,
 }
 
 /// Keeps the facts that [`Routes`] follows from. The Reconciler owns it.
@@ -102,21 +109,21 @@ impl RouteBook {
             }
         }
         self.live = routes;
-        self.finish_run(revision, None);
+        self.finish_run(revision, None, false);
     }
 
     /// A run for `revision`, which was given `routes`, failed with `error`. The proxy serves what
-    /// it served before, unless it is `down`: stopped, or not
-    /// known to serve any of it.
+    /// it served before, unless it is `stopped`, or `unserved`: not known to serve any of it.
     pub(super) fn failed(
         &mut self,
         revision: u64,
         routes: BTreeMap<Hostname, Route>,
         mut left_out: LeftOut,
         error: &DaemonError,
-        down: bool,
+        stopped: bool,
+        unserved: bool,
     ) {
-        if down {
+        if stopped || unserved {
             self.live.clear();
         }
         self.failed.clear();
@@ -129,11 +136,15 @@ impl RouteBook {
             let error = own.unwrap_or_else(|| error.clone());
             self.failed.insert(hostname, (route, error));
         }
-        self.finish_run(revision, Some(error.clone()));
+        self.finish_run(revision, Some(error.clone()), stopped);
     }
 
-    fn finish_run(&mut self, revision: u64, error: Option<DaemonError>) {
-        self.last_run = Some(LastRun { revision, error });
+    fn finish_run(&mut self, revision: u64, error: Option<DaemonError>, stopped: bool) {
+        self.last_run = Some(LastRun {
+            revision,
+            error,
+            stopped,
+        });
         self.publish();
     }
 
@@ -157,6 +168,8 @@ impl RouteBook {
         };
         let next = Routes {
             routes: self.stored.iter().map(status).collect(),
+            stored: self.stored.clone(),
+            live: self.live.keys().cloned().collect(),
             last_run: self.last_run.clone(),
         };
         self.sender.send_if_modified(|current| {
@@ -237,7 +250,7 @@ mod tests {
         let second = routes(&[("a.test", 1), ("b.test", 2), ("c.test", 2)]);
         book.set_desired(&second);
         let left_out = [(name("c.test"), error("bad route"))].into();
-        book.failed(2, second.clone(), left_out, &error("reload"), false);
+        book.failed(2, second.clone(), left_out, &error("reload"), false, false);
         assert_eq!(seen(&book, "a.test"), (true, None));
         assert_eq!(seen(&book, "b.test"), (false, Some("reload".into())));
         assert_eq!(seen(&book, "c.test"), (false, Some("bad route".into())));
@@ -246,7 +259,7 @@ mod tests {
         assert_eq!(last_run.error, Some(error("reload")));
 
         // A proxy that is down serves nothing.
-        book.failed(2, second, LeftOut::new(), &error("down"), true);
+        book.failed(2, second, LeftOut::new(), &error("down"), true, false);
         assert_eq!(seen(&book, "a.test"), (false, Some("down".into())));
     }
 }

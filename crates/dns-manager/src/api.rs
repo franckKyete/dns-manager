@@ -1,16 +1,30 @@
 //! The contract between the control server and the CLI: paths, envelope, and payloads (ADR-0005).
 
+use std::time::Duration;
+
+use dns_manager_core::domain::hostname::Hostname;
+use dns_manager_core::domain::route::Route;
+use dns_manager_core::domain::upstream::Scheme;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
+use dns_manager_core::reconcile::RouteState;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub const STATUS: &str = "/v1/status";
 pub const DOCTOR: &str = "/v1/doctor";
 pub const RELOAD: &str = "/v1/reload";
 pub const VERSION: &str = "/v1/version";
+/// The collection of Routes. One Route is at [`route`].
+pub const ROUTES: &str = "/v1/routes";
+
+/// How long a change waits to be applied, unless the request says otherwise.
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+/// The longest a request can ask to wait, because the server closes a connection after 60 s.
+pub const MAX_WAIT: Duration = Duration::from_secs(50);
 
 /// What this daemon can do, for clients that have to work with several versions of it.
-pub const CAPABILITIES: &[&str] = &["doctor", "reload", "status", "version"];
+pub const CAPABILITIES: &[&str] = &["doctor", "reload", "routes", "status", "version"];
 
 /// The payload of [`VERSION`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +44,131 @@ pub struct ReloadReport {
     /// Keys whose new value is only used after a restart of the daemon.
     #[serde(default)]
     pub restart_required: Vec<String>,
+}
+
+/// The path of one Route.
+pub fn route(hostname: &str) -> String {
+    format!("{ROUTES}/{}", encode(hostname))
+}
+
+/// Escapes everything that could change the meaning of a URL.
+pub fn encode(text: &str) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// The query of a request that changes something which then has to be applied: whether to wait
+/// for that, and how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WaitParams {
+    /// `false` answers as soon as the change is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
+    /// [`DEFAULT_WAIT`] if absent, and at most [`MAX_WAIT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl WaitParams {
+    /// How long to wait, or `None` not to.
+    pub fn limit(self) -> Result<Option<Duration>> {
+        let limit = self.timeout_ms.map_or(DEFAULT_WAIT, Duration::from_millis);
+        if limit > MAX_WAIT {
+            let message = format!("a request can wait for at most {} s", MAX_WAIT.as_secs());
+            return Err(DaemonError::new(ErrorCode::InvalidRequest, message));
+        }
+        Ok(self.wait.unwrap_or(true).then_some(limit))
+    }
+
+    /// `path` with these parameters.
+    pub fn append_to(self, path: &str) -> String {
+        match (self.wait, self.timeout_ms) {
+            (Some(false), _) => format!("{path}?wait=false"),
+            (_, Some(timeout)) => format!("{path}?timeout_ms={timeout}"),
+            _ => path.to_owned(),
+        }
+    }
+}
+
+/// The body of a `PUT` of a Route. Fields that are not known are ignored (FR-80), but those of
+/// Bindings and pinning are known, to be refused.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RegisterRequest {
+    pub upstream: Option<UpstreamRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub wildcard: bool,
+    pub insecure_upstream_tls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_header: Option<String>,
+    pub allow_remote_upstream: bool,
+    #[serde(rename = "override")]
+    pub override_owner: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamRequest {
+    pub scheme: Scheme,
+    /// Without the brackets that an IPv6 address has in a URL.
+    pub host: String,
+    pub port: u16,
+}
+
+/// A Route as `PUT` and `GET` answer it: what is stored (ADR-0008), and what follows from it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteReport {
+    pub hostname: Hostname,
+    /// `None` if the Zone of the Route is no longer managed.
+    pub zone: Option<Hostname>,
+    #[serde(flatten)]
+    pub route: Route,
+    pub state: RouteState,
+    /// Caddy serves the stored version.
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DaemonError>,
+}
+
+/// The payload of a `GET` of [`ROUTES`], sorted by hostname.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteList {
+    pub routes: Vec<RouteReport>,
+}
+
+/// The query of a `GET` of [`ROUTES`]. A Route has to match all that is given.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ListParams {
+    #[serde(default)]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    /// A uid or a label.
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+/// The payload of a `DELETE` of a Route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnregisterReport {
+    pub hostname: Hostname,
+    /// Of the Desired State after the request.
+    pub revision: u64,
+    /// `false` if the name was not registered.
+    pub removed: bool,
+    /// Caddy no longer serves the name.
+    pub applied: bool,
 }
 
 /// The envelope of a successful result.

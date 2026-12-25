@@ -136,6 +136,7 @@ async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHand
         status: handle.status(),
         doctor,
         reloader: reloader.clone(),
+        reconciler: handle.clone(),
     };
     let mut status = handle.status();
     let mut config = handle.config();

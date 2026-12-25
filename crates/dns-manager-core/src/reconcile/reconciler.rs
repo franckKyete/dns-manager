@@ -773,8 +773,8 @@ impl Reconciler {
                     let stopped = unit_state
                         .as_deref()
                         .is_some_and(|state| !is_serving(state));
-                    let down = stopped || unserved;
-                    self.routes.failed(revision, routes, left_out, &error, down);
+                    self.routes
+                        .failed(revision, routes, left_out, &error, stopped, unserved);
                 }
                 self.status.update(|facts| {
                     facts.record_failed(subsystem, error.clone(), rolled_back);

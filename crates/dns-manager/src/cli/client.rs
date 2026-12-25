@@ -7,7 +7,7 @@ use dns_manager_core::accounts;
 use dns_manager_core::config;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::paths::Paths;
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::{Method, Request, header};
 use hyper_util::rt::TokioIo;
@@ -39,25 +39,46 @@ impl Reply {
 
 /// Asks the daemon for something. Fails if there is no answer.
 pub fn get(paths: &Paths, path: &str) -> Result<Reply> {
-    run(paths, Method::GET, path, READ_TIMEOUT)
+    run(paths, Method::GET, path, None, READ_TIMEOUT)
 }
 
 /// Like [`get`], for an answer that can take the daemon up to `work` to find.
 pub fn get_after(paths: &Paths, path: &str, work: Duration) -> Result<Reply> {
-    run(paths, Method::GET, path, work + READ_TIMEOUT)
+    run(paths, Method::GET, path, None, work + READ_TIMEOUT)
 }
 
 /// Asks the daemon to do something. Fails if there is no answer.
 pub fn post(paths: &Paths, path: &str) -> Result<Reply> {
-    run(paths, Method::POST, path, CHANGE_TIMEOUT)
+    run(paths, Method::POST, path, None, CHANGE_TIMEOUT)
 }
 
-fn run(paths: &Paths, method: Method, path: &str, limit: Duration) -> Result<Reply> {
+/// Puts `body`, which is JSON. The daemon can take up to `wait` to see the change applied.
+pub fn put(paths: &Paths, path: &str, body: String, wait: Duration) -> Result<Reply> {
+    run(paths, Method::PUT, path, Some(body), change_limit(wait))
+}
+
+/// Like [`put`], to remove something.
+pub fn delete(paths: &Paths, path: &str, wait: Duration) -> Result<Reply> {
+    run(paths, Method::DELETE, path, None, change_limit(wait))
+}
+
+/// Longer than the wait, so that it is the daemon that says when that was too long.
+fn change_limit(wait: Duration) -> Duration {
+    wait + CHANGE_TIMEOUT
+}
+
+fn run(
+    paths: &Paths,
+    method: Method,
+    path: &str,
+    body: Option<String>,
+    limit: Duration,
+) -> Result<Reply> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| DaemonError::io("cannot start the async runtime", &error))?;
-    let answer = async { timeout(limit, exchange(paths, method, path)).await };
+    let answer = async { timeout(limit, exchange(paths, method, path, body)).await };
     runtime.block_on(answer).unwrap_or_else(|_| {
         Err(DaemonError::new(
             ErrorCode::Timeout,
@@ -67,7 +88,12 @@ fn run(paths: &Paths, method: Method, path: &str, limit: Duration) -> Result<Rep
     })
 }
 
-async fn exchange(paths: &Paths, method: Method, path: &str) -> Result<Reply> {
+async fn exchange(
+    paths: &Paths,
+    method: Method,
+    path: &str,
+    body: Option<String>,
+) -> Result<Reply> {
     let stream = UnixStream::connect(&paths.control_socket).await;
     let stream = match stream {
         Ok(stream) => stream,
@@ -80,7 +106,7 @@ async fn exchange(paths: &Paths, method: Method, path: &str) -> Result<Reply> {
         .method(method)
         .uri(path)
         .header(header::HOST, "localhost")
-        .body(Empty::<Bytes>::new())
+        .body(Full::<Bytes>::from(body.unwrap_or_default()))
         .map_err(|error| DaemonError::new(ErrorCode::Internal, error.to_string()))?;
     let response = async {
         let response = sender
@@ -205,6 +231,12 @@ fn incompatible(problem: &str) -> DaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_is_given_longer_than_the_longest_wait() {
+        assert!(change_limit(api::MAX_WAIT) > api::MAX_WAIT);
+        assert!(change_limit(Duration::ZERO) >= CHANGE_TIMEOUT);
+    }
 
     #[tokio::test]
     async fn only_who_is_not_in_the_group_is_told_to_join_it() {
