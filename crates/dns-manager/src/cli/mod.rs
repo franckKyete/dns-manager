@@ -32,6 +32,7 @@ pub fn run() -> ExitCode {
         Command::List(args) => commands::list::run(&args, &paths),
         Command::Get(args) => commands::get::run(&args, &paths),
         Command::Zone(args) => commands::zone::run(&args, &paths),
+        Command::Port(args) => commands::port::run(&args, &paths),
         Command::Status(args) => commands::status::run(&args, &paths),
         Command::Doctor(args) => commands::doctor::run(&args, &paths),
         Command::Reload(args) => commands::reload::run(&args, &paths),

@@ -2,6 +2,7 @@
 //!
 //! They drive the Reconciler by hand, to control what it does and when.
 
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -17,12 +18,17 @@ use crate::registry::{Caller, Registration, Request, UserSites};
 use crate::service::testing::FakeUnits;
 use crate::service::units;
 
-struct NoNetwork;
+/// No network facts. The ports say which something listens on.
+#[derive(Default)]
+struct NoNetwork(Mutex<BTreeSet<u16>>);
 
 #[async_trait]
 impl NetworkSource for NoNetwork {
     async fn capture(&self) -> Result<NetworkSnapshot> {
         Ok(NetworkSnapshot::default())
+    }
+    async fn listening_ports(&self) -> Result<BTreeSet<u16>> {
+        Ok(self.0.lock().unwrap().clone())
     }
 }
 
@@ -160,6 +166,7 @@ struct Daemon {
     events: EventStream,
     dns: Arc<Fake>,
     proxy: Arc<Fake>,
+    network: Arc<NoNetwork>,
     _dir: tempfile::TempDir,
 }
 
@@ -171,6 +178,7 @@ impl Daemon {
         let (dns, proxy) = (Fake::new(SubsystemId::Dns), Fake::new(SubsystemId::Proxy));
         let events = EventBus::default();
         let stream = events.subscribe();
+        let network = Arc::new(NoNetwork::default());
         let config = "network.advertised_address = \"192.168.1.20\"\n\
                       lifecycle.audit_interval = \"1h\"\n\
                       [[zones]]\nname = \"a.test\"\n";
@@ -181,7 +189,7 @@ impl Daemon {
             store,
             subsystems: vec![dns.clone(), proxy.clone()],
             units: Arc::new(FakeUnits::running(&[units::DNSMASQ, units::CADDY])),
-            network: Arc::new(NoNetwork),
+            network: network.clone(),
             events,
         });
         reconciler.capture();
@@ -191,6 +199,7 @@ impl Daemon {
             events: stream,
             dns,
             proxy,
+            network,
             _dir: dir,
         };
         daemon.run_for(10_000).await;
@@ -504,10 +513,11 @@ async fn a_mutation_is_answered_once_it_is_saved_and_then_applied() {
     let answer = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
     assert!(answer.changed);
     assert_eq!(answer.revision, before + 1);
-    assert_eq!(answer.hostname.as_str(), "api.a.test");
+    let hostname = answer.hostname.clone().unwrap();
+    assert_eq!(hostname.as_str(), "api.a.test");
     let route = answer.route.unwrap();
     assert_eq!(route.revision, answer.revision);
-    assert_eq!(daemon.stored().routes[&answer.hostname], route);
+    assert_eq!(daemon.stored().routes[&hostname], route);
     assert_eq!(daemon.route("api.a.test").revision, answer.revision);
 
     daemon.run_for(2000).await;
@@ -608,4 +618,54 @@ async fn an_unchanged_request_is_acknowledged_only_once_the_state_is_saved() {
     assert_eq!(again.route, first.route);
     assert_eq!(daemon.stored().revision, again.revision);
     assert!(!daemon.reconciler.unsaved);
+}
+
+fn allocate(hostname: Option<&str>) -> Request {
+    Request::AllocatePort {
+        hostname: hostname.map(Into::into),
+        label: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn allocations_at_the_same_time_give_different_ports() {
+    let mut daemon = Daemon::start().await;
+    let runs = daemon.proxy.runs();
+    let handle = daemon.handle.clone();
+    let caller = Caller {
+        uid: 1000,
+        admin: false,
+    };
+    let answers = futures::future::join_all((0..10).map(|_| handle.mutate(caller, allocate(None))));
+    let answers = tokio::join!(answers, daemon.run_for(1)).0;
+    let ports: BTreeSet<u16> = answers
+        .into_iter()
+        .map(|a| a.unwrap().port.unwrap())
+        .collect();
+    assert_eq!(ports.len(), 10);
+    assert_eq!(daemon.stored().port_allocations.len(), 10);
+    daemon.run_for(2000).await;
+    // No subsystem renders from a reservation.
+    assert_eq!(daemon.proxy.runs(), runs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_audit_releases_an_old_reservation_that_nothing_listens_on() {
+    let mut daemon = Daemon::start().await;
+    let first = daemon.mutate(allocate(None)).await.unwrap().port.unwrap();
+    let second = daemon.mutate(allocate(None)).await.unwrap().port.unwrap();
+    let young = daemon.mutate(allocate(None)).await.unwrap().port.unwrap();
+    let long_ago = serde_json::from_value(json!("2026-01-01T00:00:00Z")).unwrap();
+    for port in [first, second] {
+        let allocations = &mut daemon.reconciler.state.port_allocations;
+        allocations.get_mut(&port).unwrap().created_at = long_ago;
+    }
+    daemon.network.0.lock().unwrap().insert(second);
+
+    // Before the audit is due, nothing is released.
+    daemon.run_for(60_000).await;
+    assert_eq!(daemon.stored().port_allocations.len(), 3);
+    daemon.run_for(3_600_000).await;
+    let kept: Vec<u16> = daemon.stored().port_allocations.into_keys().collect();
+    assert_eq!(kept, [second, young]);
 }

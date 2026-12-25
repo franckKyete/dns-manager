@@ -19,6 +19,7 @@ pub struct Config {
     pub dns: DnsConfig,
     pub lifecycle: LifecycleConfig,
     pub access: AccessConfig,
+    pub ports: PortsConfig,
     pub zones: Vec<ZoneConfig>,
 }
 
@@ -190,6 +191,24 @@ impl Default for AccessConfig {
         Self {
             socket_group: "dns-manager".into(),
             admin_group: "wheel".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PortsConfig {
+    /// The first and the last port that the daemon may reserve for an app.
+    pub range: [u16; 2],
+    /// Ports that are never handed out.
+    pub reserved: Vec<u16>,
+}
+
+impl Default for PortsConfig {
+    fn default() -> Self {
+        Self {
+            range: [3000, 3999],
+            reserved: vec![3000, 3001, 3306],
         }
     }
 }

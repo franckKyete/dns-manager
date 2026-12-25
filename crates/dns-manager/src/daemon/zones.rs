@@ -14,6 +14,7 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::routing::{get, put};
 use dns_manager_core::diagnostics::status::StatusSnapshot;
+use dns_manager_core::domain::hostname::Hostname;
 use dns_manager_core::domain::zone::TlsMode;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::SubsystemId;
@@ -66,15 +67,16 @@ async fn add(
         let limit = query(params)?.limit()?;
         let tls = tls(&body)?;
         let mutated = change(&api, cred, Request::AddZone { name, tls }).await?;
-        let applied = follow(&api, cred, &mutated, limit, "added").await?;
+        let name = zone_name(&mutated)?;
+        let applied = follow(&api, cred, &name, mutated.revision, limit, "added").await?;
         let zones = api.reconciler.zones().borrow().clone();
-        let zone = zones.get(&mutated.hostname).ok_or_else(|| {
+        let zone = zones.get(&name).ok_or_else(|| {
             let message = "another request removed the Zone meanwhile";
             DaemonError::new(ErrorCode::NotFound, message)
         })?;
         Ok(ZoneReport {
             zone: ZoneEntry {
-                name: mutated.hostname,
+                name,
                 tls: zone.tls,
                 source: zone.source,
             },
@@ -96,11 +98,12 @@ async fn remove(
         let name = path(name)?;
         let limit = query(params)?.limit()?;
         let mutated = change(&api, cred, Request::RemoveZone(name)).await?;
-        let applied = follow(&api, cred, &mutated, limit, "removed").await?;
+        let name = zone_name(&mutated)?;
+        let applied = follow(&api, cred, &name, mutated.revision, limit, "removed").await?;
         Ok(ZoneRemovalReport {
             removed: mutated.changed,
             revision: mutated.revision,
-            name: mutated.hostname,
+            name,
             applied,
         })
     };
@@ -152,16 +155,24 @@ async fn change(api: &Api, cred: UCred, request: Request) -> Result<Mutated> {
     })
 }
 
+/// The Zone that the request was about.
+fn zone_name(mutated: &Mutated) -> Result<Hostname> {
+    mutated
+        .hostname
+        .clone()
+        .ok_or_else(|| DaemonError::new(ErrorCode::Internal, "a change of a Zone named none"))
+}
+
 /// Waits up to `limit` for the change to be applied, and tells whether it is. Without a limit it
 /// only looks.
 async fn follow(
     api: &Api,
     cred: UCred,
-    mutated: &Mutated,
+    name: &Hostname,
+    revision: u64,
     limit: Option<Duration>,
     done: &str,
 ) -> Result<bool> {
-    let revision = mutated.revision;
     let mut model = api.reconciler.status();
     let Some(limit) = limit else {
         let status = model.borrow().clone();
@@ -175,7 +186,6 @@ async fn follow(
         .and_then(|result| result)
         .map(|()| true)
         .map_err(|mut error| {
-            let name = &mutated.hostname;
             tracing::warn!(uid = cred.uid(), zone = %name, %error, "a saved change is not applied");
             let what = format!("`{name}` is {done}, but that is not applied yet");
             error

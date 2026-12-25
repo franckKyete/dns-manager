@@ -29,6 +29,10 @@ apply_timeout = "10s"
 socket_group = "dns-manager"
 admin_group = "wheel"                # may also administer the daemon
 
+[ports]
+range = [3000, 3999]                 # first and last port that may be reserved for an app
+reserved = [3000, 3001, 3306]        # never handed out
+
 # Add one block per zone. `tls` is "internal" (default) or "http-only".
 # [[zones]]
 # name = "myapp.test"

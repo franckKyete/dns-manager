@@ -32,6 +32,8 @@ pub enum Command {
     Get(GetArgs),
     /// Add, remove, and list Zones
     Zone(ZoneArgs),
+    /// Reserve ports for apps, or release them
+    Port(PortArgs),
     /// Show the state of the daemon, its zones, and its subsystems
     Status(OutputArgs),
     /// Check the host and the daemon, with a hint for each problem
@@ -77,7 +79,9 @@ fn wait_limit(text: &str) -> Result<Duration, String> {
 
 #[derive(Debug, Args)]
 #[command(
-    group(clap::ArgGroup::new("destination").required(true).args(["upstream", "port"])),
+    group(clap::ArgGroup::new("destination")
+        .required(true)
+        .args(["upstream", "port", "allocate_port"])),
     after_help = "Registering again as the same user with the same label updates the Route.\n\n\
                   Each `register` waits for Caddy to reload, and reloads are at least a second \
                   apart. A script that registers many Routes in a loop is much faster with \
@@ -94,6 +98,9 @@ pub struct RegisterArgs {
     /// Short for `--upstream http://localhost:<PORT>`
     #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
+    /// Reserve a free port, and send to it as with `--port`
+    #[arg(long)]
+    pub allocate_port: bool,
     /// Owner label, which keeps scripts of one user from overwriting each other [default: default]
     #[arg(long, value_name = "TEXT")]
     pub label: Option<String>,
@@ -172,6 +179,47 @@ pub struct GetArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct PortArgs {
+    #[command(subcommand)]
+    pub command: PortCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PortCommand {
+    /// Reserve a free port and print it
+    Allocate(PortAllocateArgs),
+    /// Give a reserved port back
+    Release(PortReleaseArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "The number is only reserved: your app still has to listen on it. A reservation \
+                  that no Route uses is released after an hour, unless something listens on the \
+                  port then."
+)]
+pub struct PortAllocateArgs {
+    /// The hostname the port is for. It gets the same port every time
+    #[arg(long, value_name = "HOSTNAME")]
+    pub name: Option<String>,
+    /// Owner label. Give the same one to `register` [default: default]
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PortReleaseArgs {
+    #[arg(value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: u16,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct ZoneArgs {
     #[command(subcommand)]
     pub command: ZoneCommand,
@@ -179,7 +227,7 @@ pub struct ZoneArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ZoneCommand {
-    /// Manage a Zone, or change how an added one is served (administrators only)
+    /// Add a Zone, or change how an added one is served (administrators only)
     Add(ZoneAddArgs),
     /// Stop managing an added Zone; its Routes are kept (administrators only)
     Remove(ZoneRemoveArgs),

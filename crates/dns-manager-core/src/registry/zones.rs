@@ -51,7 +51,8 @@ pub(super) fn add(
     let mut state = state.clone();
     state.zones.insert(name.clone(), record);
     Ok(Outcome {
-        hostname: name,
+        hostname: Some(name),
+        port: None,
         state: Some(state),
     })
 }
@@ -71,7 +72,8 @@ pub(super) fn remove(state: &State, context: &Context<'_>, name: &str) -> Result
     let mut state = state.clone();
     state.zones.remove(&name);
     Ok(Outcome {
-        hostname: name,
+        hostname: Some(name),
+        port: None,
         state: Some(state),
     })
 }
@@ -95,7 +97,8 @@ fn edit_the_file(message: String) -> DaemonError {
 
 fn unchanged(name: Hostname) -> Outcome {
     Outcome {
-        hostname: name,
+        hostname: Some(name),
+        port: None,
         state: None,
     }
 }

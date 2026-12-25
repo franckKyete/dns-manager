@@ -3,9 +3,10 @@
 use serde_json::Map;
 
 use super::upstream::{self, Site};
-use super::{Context, DEFAULT_LABEL, Outcome, Registration};
+use super::{Context, DEFAULT_LABEL, Outcome, Registration, ports};
 use crate::domain::hostname::Hostname;
 use crate::domain::route::{Owner, Route, RouteOptions};
+use crate::domain::upstream::Upstream;
 use crate::domain::zone::{is_reserved, managed_zones, zone_of};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::ids::RouteId;
@@ -53,22 +54,30 @@ pub(super) fn register(
         check_override(context, request, &hostname, route)?;
     }
 
+    let mut new_upstream = request.upstream.clone();
+    if request.allocate_port {
+        // Stands in until the port is chosen, which is the last check.
+        new_upstream.port = context.config.ports.range[0];
+    }
+
     // Who may name a remote Upstream is the same question as who may use it.
     if request.allow_remote_upstream && !caller.admin {
         let message = "only an administrator may allow a remote Upstream";
         return Err(DaemonError::new(ErrorCode::Forbidden, message)
             .with_hint("run it with sudo, or leave out `--allow-remote`"));
     }
-    let same_upstream = own.is_some_and(|route| {
-        let stored = &route.upstream;
-        let new = &request.upstream;
-        (stored.scheme, &stored.host, stored.port) == (new.scheme, &new.host, new.port)
-    });
+    let same_as_stored = |new: &Upstream| {
+        own.is_some_and(|route| {
+            let stored = &route.upstream;
+            (stored.scheme, &stored.host, stored.port) == (new.scheme, &new.host, new.port)
+        })
+    };
     // A grant holds for the Upstream it was given for, unless an admin decides again.
     let allow_remote_upstream = if caller.admin {
         request.allow_remote_upstream
     } else {
-        same_upstream && own.is_some_and(|route| route.options.allow_remote_upstream)
+        same_as_stored(&new_upstream)
+            && own.is_some_and(|route| route.options.allow_remote_upstream)
     };
     let site = Site {
         hostname: &hostname,
@@ -76,11 +85,49 @@ pub(super) fn register(
         host_header: request.host_header.as_deref(),
     };
     upstream::check(
-        &request.upstream,
+        &new_upstream,
         &site,
         allow_remote_upstream,
         state.node.advertised_address,
     )?;
+
+    // The port of another machine is none of the ports here.
+    let local = upstream::on_this_host(&new_upstream, state.node.advertised_address);
+    let mut reserve = false;
+    let mut overridden = false;
+    if request.allocate_port {
+        // The Owner keeps what it reserved for the name, as `port allocate` answers it, and else
+        // a reserved port that the Route already has.
+        let current = || {
+            let port = own.filter(|_| local)?.upstream.port;
+            let allocation = state.port_allocations.get(&port)?;
+            let kept = ports::owns(allocation, caller.uid, label)
+                && !context.config.ports.reserved.contains(&port);
+            kept.then_some(port)
+        };
+        let kept =
+            ports::reserved_for(state, context, caller.uid, label, &hostname).or_else(current);
+        new_upstream.port = if let Some(port) = kept {
+            port
+        } else {
+            reserve = true;
+            ports::find(state, context, Some(&hostname))?
+        };
+    } else if local
+        && let Some(allocation) = state.port_allocations.get(&new_upstream.port)
+        && !ports::owns(allocation, caller.uid, label)
+    {
+        // An override takes away the Route that holds the reservation, and it goes with that.
+        overridden = own.is_none() && ports::only_user(state, new_upstream.port, &hostname);
+        if !overridden {
+            let message = format!("port {} is reserved by another Owner", new_upstream.port);
+            return Err(DaemonError::new(ErrorCode::PortConflict, message).with_hint(
+            "use another port; your own reservation needs the same `--label` as when you made it",
+        ));
+        }
+    }
+    let same_upstream = same_as_stored(&new_upstream);
+    let allocated = request.allocate_port.then_some(new_upstream.port);
 
     let mut options = RouteOptions {
         wildcard: request.wildcard,
@@ -92,11 +139,11 @@ pub(super) fn register(
     let route = if let Some(old) = own {
         options.extra.clone_from(&old.options.extra);
         if same_upstream && old.options == options && old.bindings.is_empty() {
-            return Ok(unchanged(hostname));
+            return Ok(unchanged(hostname, allocated));
         }
         let mut route = old.clone();
         if !same_upstream {
-            route.upstream = request.upstream.clone();
+            route.upstream = new_upstream.clone();
             // What a later version stored about the Upstream stays (ADR-0008).
             route.upstream.extra.clone_from(&old.upstream.extra);
         }
@@ -116,7 +163,7 @@ pub(super) fn register(
                 label: label.to_owned(),
                 extra: Map::new(),
             },
-            upstream: request.upstream.clone(),
+            upstream: new_upstream.clone(),
             options,
             pinned: false,
             bindings: Vec::new(),
@@ -126,10 +173,22 @@ pub(super) fn register(
             extra: Map::new(),
         }
     };
+    let port = route.upstream.port;
+    let previous = existing.map(|route| route.upstream.port);
     let mut state = state.clone();
+    if overridden {
+        state.port_allocations.remove(&port);
+    }
+    if reserve {
+        ports::insert(&mut state, context, port, label, Some(hostname.clone()));
+    }
     state.routes.insert(hostname.clone(), route);
+    for port in previous.into_iter().chain([port]) {
+        ports::settle(&mut state, port);
+    }
     Ok(Outcome {
-        hostname,
+        hostname: Some(hostname),
+        port: allocated,
         state: Some(state),
     })
 }
@@ -139,7 +198,7 @@ pub(super) fn register(
 pub(super) fn unregister(state: &State, context: &Context<'_>, hostname: &str) -> Result<Outcome> {
     let hostname = parse(hostname)?;
     let Some(route) = state.routes.get(&hostname) else {
-        return Ok(unchanged(hostname));
+        return Ok(unchanged(hostname, None));
     };
     let caller = context.caller;
     if route.owner.uid != caller.uid && !caller.admin {
@@ -147,22 +206,26 @@ pub(super) fn unregister(state: &State, context: &Context<'_>, hostname: &str) -
         return Err(DaemonError::new(ErrorCode::Forbidden, message)
             .with_hint("run it with sudo, or ask its owner"));
     }
+    let port = route.upstream.port;
     let mut state = state.clone();
     state.routes.remove(&hostname);
+    ports::settle(&mut state, port);
     Ok(Outcome {
-        hostname,
+        hostname: Some(hostname),
+        port: None,
         state: Some(state),
     })
 }
 
-fn unchanged(hostname: Hostname) -> Outcome {
+fn unchanged(hostname: Hostname, port: Option<u16>) -> Outcome {
     Outcome {
-        hostname,
+        hostname: Some(hostname),
+        port,
         state: None,
     }
 }
 
-fn parse(hostname: &str) -> Result<Hostname> {
+pub(super) fn parse(hostname: &str) -> Result<Hostname> {
     hostname.parse().map_err(|reason| {
         // The name is not repeated: it may hold anything.
         DaemonError::new(
@@ -172,7 +235,7 @@ fn parse(hostname: &str) -> Result<Hostname> {
     })
 }
 
-fn owner_label(label: Option<&str>) -> Result<&str> {
+pub(super) fn owner_label(label: Option<&str>) -> Result<&str> {
     let label = label.unwrap_or(DEFAULT_LABEL);
     let length = label.chars().count();
     if length == 0 || length > MAX_LABEL_CHARACTERS || label.chars().any(char::is_control) {

@@ -5,6 +5,7 @@ mod control;
 pub mod doctor;
 mod logging;
 mod notify;
+mod ports;
 mod reload;
 mod routes;
 pub mod runtime;

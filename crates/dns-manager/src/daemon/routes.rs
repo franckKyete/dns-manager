@@ -16,7 +16,7 @@ use axum::routing::get;
 use dns_manager_core::diagnostics::status::StatusSnapshot;
 use dns_manager_core::domain::hostname::Hostname;
 use dns_manager_core::domain::route::Route;
-use dns_manager_core::domain::upstream::Upstream;
+use dns_manager_core::domain::upstream::{Scheme, Upstream};
 use dns_manager_core::domain::zone::{TlsMode, zone_of};
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::reconcile::{Mutated, RouteState, RouteStatus, Routes};
@@ -28,7 +28,8 @@ use super::access::Role;
 use super::control::{Api, invalid, respond};
 use super::waiting;
 use crate::api::{
-    self, ListParams, RegisterRequest, RouteList, RouteReport, UnregisterReport, WaitParams,
+    self, ListParams, RegisterRequest, RouteList, RouteReport, UnregisterReport, UpstreamRequest,
+    WaitParams,
 };
 
 /// Fields of a [`RouteReport`] that are not stored. A stored field of a later version must not
@@ -63,11 +64,9 @@ async fn register(
         let label = label.unwrap_or_else(|| DEFAULT_LABEL.to_owned());
         let request = Request::Register(registration);
         let mutated = change(&api, cred, request, label).await?;
-        let Some(route) = mutated.route.clone() else {
-            let message = "a registration left no Route behind";
-            return Err(DaemonError::new(ErrorCode::Internal, message));
+        let (Some(route), Some(hostname)) = (mutated.route, mutated.hostname) else {
+            return Err(no_route("a registration left no Route behind"));
         };
-        let hostname = mutated.hostname;
         let routes = match limit {
             Some(limit) => {
                 let outcome = wait_until_served(&api, &hostname, &route, limit).await;
@@ -97,10 +96,13 @@ async fn unregister(
         let stored = stored.and_then(|name| routes.stored.get(&name));
         let label = stored.map_or_else(String::new, |route| route.owner.label.clone());
         let mutated = change(&api, cred, Request::Unregister(hostname), label).await?;
+        let Some(hostname) = mutated.hostname.clone() else {
+            return Err(no_route("an unregistration named no Route"));
+        };
         let applied = match limit {
             Some(limit) => {
-                let outcome = wait_until_gone(&api, &mutated, limit).await;
-                log_outcome(cred, &mutated.hostname, &outcome);
+                let outcome = wait_until_gone(&api, &mutated, &hostname, limit).await;
+                log_outcome(cred, &hostname, &outcome);
                 outcome?;
                 true
             }
@@ -112,13 +114,13 @@ async fn unregister(
                         .routes()
                         .borrow()
                         .may_serve
-                        .contains(&mutated.hostname)
+                        .contains(&hostname)
             }
         };
         Ok(UnregisterReport {
             removed: mutated.changed,
             revision: mutated.revision,
-            hostname: mutated.hostname,
+            hostname,
             applied,
         })
     };
@@ -178,7 +180,12 @@ fn route_state(name: &str) -> Result<RouteState> {
 
 /// Saves what the caller asks for, and logs it. Ends even if the caller goes away, so that no
 /// change goes unlogged.
-async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Result<Mutated> {
+pub(super) async fn change(
+    api: &Api,
+    cred: UCred,
+    request: Request,
+    label: String,
+) -> Result<Mutated> {
     let admin = api.access.require(Role::Admin, cred).await.is_ok();
     let caller = Caller {
         uid: cred.uid(),
@@ -191,6 +198,14 @@ async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Resu
             Request::Unregister(hostname) => ("unregister", hostname.clone()),
             // Those about Zones are saved in `zones`.
             Request::AddZone { name, .. } | Request::RemoveZone(name) => ("zone", name.clone()),
+            Request::AllocatePort { hostname, .. } => {
+                ("port allocate", hostname.clone().unwrap_or_default())
+            }
+            Request::ReleasePort(_) => ("port release", String::new()),
+        };
+        let asked = match &request {
+            Request::ReleasePort(port) => Some(*port),
+            _ => None,
         };
         let result = reconciler.mutate(caller, request).await;
         let (uid, pid) = (cred.uid(), cred.pid());
@@ -202,9 +217,10 @@ async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Resu
                 } else {
                     "unchanged"
                 };
-                let revision = mutated.revision;
+                let (revision, port) = (mutated.revision, mutated.port);
                 tracing::info!(
-                    uid, pid, ?label, route = ?hostname, result = outcome, revision, "{action}"
+                    uid, pid, ?label, route = ?hostname, port, result = outcome, revision,
+                    "{action}"
                 );
             }
             Err(error) => {
@@ -212,7 +228,8 @@ async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Resu
                 let label: String = label.chars().take(LOGGED_CHARACTERS).collect();
                 let hostname: String = hostname.chars().take(LOGGED_CHARACTERS).collect();
                 tracing::info!(
-                    uid, pid, ?label, route = ?hostname, result = %error.code, "{action} refused"
+                    uid, pid, ?label, route = ?hostname, port = asked, result = %error.code,
+                    "{action} refused"
                 );
             }
         }
@@ -280,8 +297,12 @@ fn served(routes: &Routes, hostname: &Hostname, route: &Route) -> Option<Result<
 }
 
 /// Waits until the proxy no longer serves the name of an `unregister`.
-async fn wait_until_gone(api: &Api, mutated: &Mutated, limit: Duration) -> Result<()> {
-    let hostname = &mutated.hostname;
+async fn wait_until_gone(
+    api: &Api,
+    mutated: &Mutated,
+    hostname: &Hostname,
+    limit: Duration,
+) -> Result<()> {
     // A request that changed nothing has no run of its own to wait for: the revision is global,
     // and the proxy may never reach it.
     let revision = if mutated.changed {
@@ -341,9 +362,19 @@ fn advised(mut error: DaemonError, advice: &str) -> DaemonError {
 fn registration(hostname: String, body: &[u8]) -> Result<Registration> {
     let request: RegisterRequest = serde_json::from_slice(body)
         .map_err(|error| invalid(format!("the body is not a registration: {error}")))?;
-    let upstream = request
-        .upstream
-        .ok_or_else(|| invalid("`upstream` is missing"))?;
+    let upstream = match (request.upstream, request.allocate_port) {
+        (Some(upstream), false) => upstream,
+        // The registry puts the port it reserves into this one.
+        (None, true) => UpstreamRequest {
+            scheme: Scheme::Http,
+            host: "localhost".into(),
+            port: 0,
+        },
+        (None, false) => return Err(invalid("`upstream` is missing")),
+        (Some(_), true) => {
+            return Err(invalid("give `upstream` or `allocate_port`, not both"));
+        }
+    };
     let upstream = Upstream {
         scheme: upstream.scheme,
         host: upstream.host,
@@ -357,6 +388,7 @@ fn registration(hostname: String, body: &[u8]) -> Result<Registration> {
     };
     Ok(Registration {
         label: request.label,
+        allocate_port: request.allocate_port,
         wildcard: request.wildcard,
         insecure_upstream_tls: request.insecure_upstream_tls,
         host_header: request.host_header,
@@ -388,6 +420,10 @@ fn report(api: &Api, routes: &Routes, hostname: &Hostname) -> Option<RouteReport
         applied: status.applied,
         error: status.error.clone(),
     })
+}
+
+fn no_route(message: &str) -> DaemonError {
+    DaemonError::new(ErrorCode::Internal, message)
 }
 
 fn not_registered(hostname: &Hostname) -> DaemonError {

@@ -52,6 +52,11 @@ pub fn post(paths: &Paths, path: &str) -> Result<Reply> {
     run(paths, Method::POST, path, None, CHANGE_TIMEOUT)
 }
 
+/// Like [`post`], with `body`, which is JSON.
+pub fn post_json(paths: &Paths, path: &str, body: String) -> Result<Reply> {
+    run(paths, Method::POST, path, Some(body), CHANGE_TIMEOUT)
+}
+
 /// Puts `body`, which is JSON. The daemon can take up to `wait` to see the change applied.
 pub fn put(paths: &Paths, path: &str, body: String, wait: Duration) -> Result<Reply> {
     run(paths, Method::PUT, path, Some(body), change_limit(wait))
