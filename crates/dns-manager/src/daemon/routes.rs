@@ -98,12 +98,16 @@ async fn unregister(
                 outcome?;
                 true
             }
-            None => !api
-                .reconciler
-                .routes()
-                .borrow()
-                .live
-                .contains(&mutated.hostname),
+            // What was just removed is not known to be gone before a run has seen that.
+            None => {
+                !mutated.changed
+                    && !api
+                        .reconciler
+                        .routes()
+                        .borrow()
+                        .live
+                        .contains(&mutated.hostname)
+            }
         };
         Ok(UnregisterReport {
             removed: mutated.changed,
