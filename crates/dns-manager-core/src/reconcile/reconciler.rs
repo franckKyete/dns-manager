@@ -212,6 +212,7 @@ impl Reconciler {
             }
         });
         let routes = RouteBook::new(&state.routes);
+        status.update(|facts| facts.set_route_counts(routes.counts()));
         let store = setup.store;
         let now = Instant::now();
         Self {
@@ -443,13 +444,15 @@ impl Reconciler {
     fn publish_desired(&mut self) {
         let zones = managed_zones(&self.config.borrow().zones, &self.state.zones);
         let revision = self.state.revision;
+        self.routes.set_desired(&self.state.routes);
+        let routes = self.routes.counts();
         self.status.update(|facts| {
             facts.set_desired(revision, zones.into_keys());
+            facts.set_route_counts(routes);
             for (subsystem, revision) in self.lanes.input_revisions() {
                 facts.set_input_revision(subsystem, revision);
             }
         });
-        self.routes.set_desired(&self.state.routes);
     }
 
     async fn reload(&mut self, candidate: Result<Config>) -> Result<u64> {
@@ -734,6 +737,7 @@ impl Reconciler {
         } = finished;
         let lane = &mut self.lanes[lane];
         let subsystem = lane.subsystem.id();
+        let notes = lane.subsystem.caddyfile_notes();
         let ended = match &outcome {
             Ok(Applied { changed: false, .. }) => Ended::Unchanged,
             Ok(_) => Ended::Changed,
@@ -746,7 +750,12 @@ impl Reconciler {
                 if subsystem == SubsystemId::Proxy {
                     self.routes.applied(revision, routes, applied.left_out);
                 }
+                let routes = self.routes.counts();
                 self.status.update(|facts| {
+                    facts.set_route_counts(routes);
+                    if let Some(notes) = notes {
+                        facts.set_caddyfile_notes(notes);
+                    }
                     if applied.not_set_up {
                         facts.record_not_set_up(subsystem, revision);
                     } else {
@@ -776,7 +785,12 @@ impl Reconciler {
                     let down = stopped || unserved;
                     self.routes.failed(revision, routes, left_out, &error, down);
                 }
+                let routes = self.routes.counts();
                 self.status.update(|facts| {
+                    facts.set_route_counts(routes);
+                    if let Some(notes) = notes {
+                        facts.set_caddyfile_notes(notes);
+                    }
                     facts.record_failed(subsystem, error.clone(), rolled_back);
                     facts.set_unit_state(subsystem, unit_state);
                 });
