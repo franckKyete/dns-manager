@@ -12,6 +12,8 @@ use crate::domain::zone::TlsMode;
 use crate::error::{DaemonError, ErrorCode};
 
 /// The hosts the user's Caddyfile serves, each with the port it is served on.
+///
+/// Empty as long as nothing has read that Caddyfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSites {
     hosts: BTreeSet<(String, u16)>,
@@ -93,10 +95,21 @@ impl UserSites {
         Some(
             DaemonError::new(
                 ErrorCode::SiteConflict,
-                format!("your Caddyfile already serves {taken}"),
+                format!("your own Caddyfile already serves `{taken}`"),
             )
-            .with_hint("remove that site from the Caddyfile, or use another name"),
+            .with_hint("remove the site from the Caddyfile, or register another name"),
         )
+    }
+}
+
+/// Sites on the usual ports.
+impl<H: AsRef<str>> FromIterator<(H, u16)> for UserSites {
+    fn from_iter<I: IntoIterator<Item = (H, u16)>>(sites: I) -> Self {
+        let lowercase = |(host, port): (H, u16)| (host.as_ref().to_ascii_lowercase(), port);
+        Self {
+            hosts: sites.into_iter().map(lowercase).collect(),
+            ..Self::default()
+        }
     }
 }
 

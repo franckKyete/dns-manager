@@ -14,6 +14,7 @@ use crate::domain::route::Route;
 use crate::domain::zone::TlsMode;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::SubsystemId;
+use crate::registry::UserSites;
 
 /// The minimum interval of a service that is reloaded. systemd limits how often a unit may start,
 /// which does not count reloads (ADR-0011).
@@ -90,6 +91,12 @@ pub trait Subsystem: Send + Sync {
     /// The least time from a run that changed something, or failed, to the next run.
     fn min_interval(&self, network: &NetworkConfig) -> Duration;
 
+    /// The names that the user's own configuration of the service serves, as last seen. A new
+    /// Route must not take one of them. `None` for a service without such a configuration.
+    fn user_sites(&self) -> Option<UserSites> {
+        None
+    }
+
     /// Equal states give equal artifacts.
     async fn render(&self, desired: &DesiredState) -> Result<Rendered>;
 
@@ -154,7 +161,8 @@ pub enum Rollback {
     Done,
     /// The service may be down, or may use another artifact than the live one. The next run applies
     /// again, whatever the desired state is then.
-    Failed(DaemonError),
+    /// Boxed to keep the error small.
+    Failed(Box<DaemonError>),
 }
 
 /// Brings `subsystem` to the desired state, or back to its last known good one.
@@ -205,7 +213,7 @@ pub async fn run(
             let failed = applied_it.then_some(&artifact);
             let rollback = match roll_back(subsystem, failed, in_doubt).await {
                 Ok(()) => Rollback::Done,
-                Err(error) => Rollback::Failed(error),
+                Err(error) => Rollback::Failed(Box::new(error)),
             };
             Err(Failure {
                 error,
@@ -421,7 +429,7 @@ mod tests {
             let (result, _) = Fake::new(&[first, failing]).run().await;
             let failure = result.unwrap_err();
             assert_eq!(failure.error, error(first));
-            assert_eq!(failure.rollback, Rollback::Failed(error(failing)));
+            assert_eq!(failure.rollback, Rollback::Failed(Box::new(error(failing))));
         }
     }
 
@@ -444,7 +452,7 @@ mod tests {
         fake.proven = false;
         let (result, steps) = fake.run().await;
         let rollback = result.unwrap_err().rollback;
-        assert_eq!(rollback, Rollback::Failed(error("check_live")));
+        assert_eq!(rollback, Rollback::Failed(Box::new(error("check_live"))));
         assert!(steps.ends_with("restore, check_live"), "{steps}");
     }
 

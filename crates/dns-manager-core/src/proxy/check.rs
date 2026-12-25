@@ -1,7 +1,8 @@
 //! Renders the Caddy file and checks it with the user's Caddyfile (ADR-0007): Routes that collide
-//! with the user's sites are left out, and so is a Route that Caddy would reject.
+//! with the user's sites are left out, and so is a Route or a name of a Zone page that Caddy would
+//! reject.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -13,7 +14,7 @@ use tokio::task::spawn_blocking;
 
 use super::adapt::{self, Adapt, AdaptError, CADDYFILE};
 use super::collisions::UserSites;
-use super::render::{CaddyFile, render_beside};
+use super::render::{CaddyFile, page_addresses, page_site, render_without};
 use crate::dns::DropInFiles;
 use crate::domain::hostname::Hostname;
 use crate::error::{DaemonError, ErrorCode, Result};
@@ -63,12 +64,13 @@ impl RouteCheck {
 
     /// The file to apply. It fails if Caddy rejects the file for a reason that is not one Route.
     pub async fn render(&self, desired: &DesiredState) -> Result<Checked> {
+        self.remove_leftovers().await?;
         let (caddyfile, baseline) = match self.baseline().await? {
             Ok(found) => found,
             Err(error) => {
                 let sites = UserSites::default();
                 return Ok(Checked {
-                    file: self.render_known(desired, &sites),
+                    file: self.render_known(desired, &sites, &BTreeSet::new()),
                     caddyfile_error: Some(error),
                 });
             }
@@ -80,7 +82,7 @@ impl RouteCheck {
             }
             modified
         });
-        let file = self.render_known(desired, &baseline);
+        let file = self.render_known(desired, &baseline, &BTreeSet::new());
         let file = match self.accepts(&caddyfile, &file).await {
             Ok(()) => file,
             Err(AdaptError::Failed(error)) => return Err(error),
@@ -93,6 +95,24 @@ impl RouteCheck {
             file,
             caddyfile_error: None,
         })
+    }
+
+    /// A copy of the Caddyfile stays behind if the daemon was killed during a check.
+    async fn remove_leftovers(&self) -> Result<()> {
+        let dir = self.check_dir();
+        blocking(move || {
+            clear(&dir).map_err(|error| {
+                DaemonError::new(
+                    ErrorCode::ApplyFailed,
+                    format!("cannot empty {}: {error}", dir.display()),
+                )
+            })
+        })
+        .await
+    }
+
+    fn check_dir(&self) -> PathBuf {
+        self.paths.state_dir.join("caddy/check")
     }
 
     /// The user's Caddyfile and what it serves without the Caddy file. The inner error says why
@@ -123,8 +143,13 @@ impl RouteCheck {
     }
 
     /// The file without the Routes that are remembered as rejected.
-    fn render_known(&self, desired: &DesiredState, sites: &UserSites) -> CaddyFile {
-        let file = render_beside(desired, sites);
+    fn render_known(
+        &self,
+        desired: &DesiredState,
+        sites: &UserSites,
+        refused: &BTreeSet<String>,
+    ) -> CaddyFile {
+        let file = render_without(desired, sites, refused);
         let mut rejected = self.rejected.lock().unwrap_or_else(PoisonError::into_inner);
         rejected.retain(|hostname, block| {
             desired.routes.contains_key(hostname)
@@ -149,6 +174,50 @@ impl RouteCheck {
         self.adapt_copy(caddyfile, Some(candidate)).await.map(drop)
     }
 
+    /// The names of the Zone pages that Caddy refuses beside the user's Caddyfile: a site of the
+    /// user on another port can clash over how the certificate of its name is got.
+    async fn refused_pages(
+        &self,
+        desired: &DesiredState,
+        sites: &UserSites,
+        caddyfile: &[u8],
+    ) -> Result<BTreeSet<String>> {
+        let pages: Vec<_> = desired
+            .zones
+            .iter()
+            .map(|(zone, tls)| {
+                let mut names = page_addresses(zone, &desired.zones);
+                names.retain(|name| !sites.serves(name, *tls));
+                (zone, *tls, names)
+            })
+            .filter(|(_, _, names)| !names.is_empty())
+            .collect();
+        let all: String = pages
+            .iter()
+            .map(|(zone, tls, names)| page_site(zone, *tls, names))
+            .collect();
+        let mut refused = BTreeSet::new();
+        match self.adapt_copy(caddyfile, Some(&all)).await {
+            Ok(_) => return Ok(refused),
+            Err(AdaptError::Failed(error)) => return Err(error),
+            Err(AdaptError::Rejected(_)) => {}
+        }
+        for (zone, tls, names) in pages {
+            for name in names {
+                let alone = page_site(zone, tls, std::slice::from_ref(&name));
+                match self.adapt_copy(caddyfile, Some(&alone)).await {
+                    Ok(_) => {}
+                    Err(AdaptError::Failed(error)) => return Err(error),
+                    Err(AdaptError::Rejected(_)) => {
+                        refused.insert(name);
+                    }
+                }
+            }
+        }
+        // All of them refused alone is a fault of the Caddyfile itself, not of these names.
+        Ok(refused)
+    }
+
     /// Checks single Routes to find those Caddy rejects, and returns the file without them.
     async fn isolate(
         &self,
@@ -158,16 +227,26 @@ impl RouteCheck {
         mut file: CaddyFile,
         mut rejection: AdaptError,
     ) -> Result<CaddyFile> {
+        // The Zone pages first, since every file below has them.
+        let refused = self.refused_pages(desired, sites, caddyfile).await?;
+        if !refused.is_empty() {
+            file = self.render_known(desired, sites, &refused);
+            match self.accepts(caddyfile, &file).await {
+                Ok(()) => return Ok(warn_of_refused(file)),
+                Err(AdaptError::Failed(error)) => return Err(error),
+                Err(error) => rejection = error,
+            }
+        }
         let only = |hostname: Option<&Hostname>| {
             let mut alone = desired.clone();
             alone.routes.retain(|name, _| Some(name) == hostname);
-            render_beside(&alone, sites)
+            render_without(&alone, sites, &refused)
         };
         // Without this, a fault that is no Route's would be blamed on every one of them.
         match self.accepts(caddyfile, &only(None)).await {
             Ok(()) => {}
             Err(AdaptError::Failed(error)) => return Err(error),
-            Err(error) => return Err(refused(&error)),
+            Err(error) => return Err(rejected_file(&error)),
         }
         let previous = DropInFiles::caddy(&self.paths).previous();
         // Without a last good file every Route is new.
@@ -201,12 +280,12 @@ impl RouteCheck {
             }
             file = without(desired, sites, file, &bad);
             match self.accepts(caddyfile, &file).await {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(warn_of_refused(file)),
                 Err(AdaptError::Failed(error)) => return Err(error),
                 Err(error) => rejection = error,
             }
         }
-        Err(refused(&rejection))
+        Err(rejected_file(&rejection))
     }
 
     /// Runs `caddy adapt` on a private copy of the Caddyfile that imports `candidate` in place of
@@ -216,7 +295,7 @@ impl RouteCheck {
         caddyfile: &[u8],
         candidate: Option<&str>,
     ) -> std::result::Result<Vec<u8>, AdaptError> {
-        let dir = self.paths.state_dir.join("caddy/check");
+        let dir = self.check_dir();
         let candidate_path = dir.join("dns-manager.caddy");
         let import = candidate.map(|_| candidate_path.as_path());
         let copy = adapt::with_import_of(caddyfile, import);
@@ -258,7 +337,7 @@ fn without(
     served
         .routes
         .retain(|hostname, _| file.blocks.contains_key(hostname) && !bad.contains(hostname));
-    let mut result = render_beside(&served, sites);
+    let mut result = render_without(&served, sites, &file.refused_pages);
     result.left_out = file.left_out;
     for hostname in bad {
         let error = DaemonError::new(
@@ -269,6 +348,29 @@ fn without(
         result.left_out.insert(hostname.clone(), error);
     }
     result
+}
+
+fn warn_of_refused(file: CaddyFile) -> CaddyFile {
+    for name in &file.refused_pages {
+        tracing::warn!(
+            %name,
+            "Caddy refuses the page for unknown names beside your Caddyfile, so it is left out"
+        );
+    }
+    file
+}
+
+/// Removes the files in `dir`, if there is one.
+fn clear(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        fs::remove_file(entry?.path())?;
+    }
+    Ok(())
 }
 
 fn unusable(reason: &str) -> DaemonError {
@@ -283,7 +385,7 @@ fn unusable(reason: &str) -> DaemonError {
     )
 }
 
-fn refused(error: &AdaptError) -> DaemonError {
+fn rejected_file(error: &AdaptError) -> DaemonError {
     DaemonError::new(
         ErrorCode::ApplyFailed,
         format!("the Caddy file does not work with your Caddyfile: {error}"),

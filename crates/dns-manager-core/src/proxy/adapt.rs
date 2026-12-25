@@ -97,8 +97,14 @@ impl Adapt for CaddyAdapt {
             .map_err(|error| AdaptError::Failed(self.spawn_error(&error)))?;
         if output.status.success() {
             Ok(output.stdout)
-        } else {
+        } else if output.status.code().is_some() {
             Err(AdaptError::Rejected(output.status.to_string()))
+        } else {
+            // Killed, for example when memory ran out: it did not judge the file.
+            Err(AdaptError::Failed(DaemonError::new(
+                ErrorCode::ApplyFailed,
+                format!("`caddy adapt` was killed ({})", output.status),
+            )))
         }
     }
 }
@@ -153,9 +159,11 @@ fn import_argument(line: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let argument = words.next().filter(|word| !word.starts_with(b"#"))?;
-    let quoted = argument
-        .strip_prefix(b"\"")
-        .and_then(|rest| rest.strip_suffix(b"\""));
+    let quoted = [b"\"", b"`"].into_iter().find_map(|quote| {
+        argument
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    });
     Some(quoted.unwrap_or(argument))
 }
 
@@ -177,6 +185,7 @@ mod tests {
             "  import \"/etc/caddy/dns-manager/*.caddy\"\n",
             "import dns-manager/*.caddy\r\n",
             "import ./dns-manager/*\n",
+            "import `/etc/caddy/dns-manager/*.caddy`\n",
         ] {
             assert!(imports_caddy_file(line.as_bytes()), "{line:?}");
         }

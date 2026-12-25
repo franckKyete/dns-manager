@@ -13,5 +13,5 @@ mod routes;
 mod scheduler;
 
 pub use address::{KernelNetwork, NetworkSource};
-pub use reconciler::{Reconciler, ReconcilerHandle, Setup};
+pub use reconciler::{Mutated, Reconciler, ReconcilerHandle, Setup};
 pub use routes::{LastRun, RouteState, RouteStatus, Routes};

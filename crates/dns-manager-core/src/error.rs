@@ -4,6 +4,7 @@
 //! never renamed or moved to another category.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// Result of a fallible daemon operation.
 pub type Result<T> = std::result::Result<T, DaemonError>;
@@ -26,8 +27,6 @@ pub enum ErrorCode {
     NameTaken,
     /// The hostname is a Reserved Host.
     NameReserved,
-    /// The user's own Caddyfile serves the hostname.
-    SiteConflict,
     /// The Upstream is outside the ranges a caller may use.
     UpstreamForbidden,
     /// The caller lacks the required role.
@@ -40,6 +39,10 @@ pub enum ErrorCode {
     ApplyFailed,
     /// An operation did not finish in time.
     Timeout,
+    /// The user's own Caddyfile serves this name (ADR-0007).
+    SiteConflict,
+    /// This version cannot do that yet.
+    Unsupported,
     /// The daemon, or a service it depends on, cannot be reached.
     DaemonUnreachable,
     /// A code from a newer daemon. Never produced, only read.
@@ -52,15 +55,16 @@ impl ErrorCode {
     pub const fn exit_category(self) -> ExitCategory {
         match self {
             Self::Internal | Self::Unknown => ExitCategory::Internal,
-            Self::InvalidConfig | Self::InvalidRequest | Self::InvalidHostname => {
-                ExitCategory::Usage
-            }
+            Self::InvalidConfig
+            | Self::InvalidRequest
+            | Self::InvalidHostname
+            | Self::Unsupported => ExitCategory::Usage,
             Self::AlreadyRunning
             | Self::NameTaken
             | Self::NameReserved
-            | Self::SiteConflict
             | Self::UpstreamForbidden
-            | Self::Forbidden => ExitCategory::Conflict,
+            | Self::Forbidden
+            | Self::SiteConflict => ExitCategory::Conflict,
             Self::NotFound | Self::ZoneNotManaged => ExitCategory::NotFound,
             Self::ApplyFailed => ExitCategory::Runtime,
             Self::Timeout | Self::DaemonUnreachable => ExitCategory::Unavailable,
@@ -77,13 +81,14 @@ impl ErrorCode {
             Self::AlreadyRunning => "already-running",
             Self::NameTaken => "name-taken",
             Self::NameReserved => "name-reserved",
-            Self::SiteConflict => "site-conflict",
             Self::UpstreamForbidden => "upstream-forbidden",
             Self::Forbidden => "forbidden",
             Self::NotFound => "not-found",
             Self::ZoneNotManaged => "zone-not-managed",
             Self::ApplyFailed => "apply-failed",
             Self::Timeout => "timeout",
+            Self::SiteConflict => "site-conflict",
+            Self::Unsupported => "unsupported",
             Self::DaemonUnreachable => "daemon-unreachable",
             Self::Unknown => "unknown",
         }
@@ -129,6 +134,9 @@ pub struct DaemonError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// Facts about the failure for programs (ADR-0005). Boxed to keep the error small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<Map<String, Value>>>,
 }
 
 impl DaemonError {
@@ -137,6 +145,7 @@ impl DaemonError {
             code,
             message: message.into(),
             hint: None,
+            details: None,
         }
     }
 
@@ -144,6 +153,13 @@ impl DaemonError {
     #[must_use]
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// Adds facts that a program needs to act on the failure.
+    #[must_use]
+    pub fn with_details(mut self, details: Map<String, Value>) -> Self {
+        self.details = Some(Box::new(details));
         self
     }
 
@@ -167,13 +183,14 @@ mod tests {
             (ErrorCode::AlreadyRunning, 3),
             (ErrorCode::NameTaken, 3),
             (ErrorCode::NameReserved, 3),
-            (ErrorCode::SiteConflict, 3),
             (ErrorCode::UpstreamForbidden, 3),
             (ErrorCode::Forbidden, 3),
             (ErrorCode::NotFound, 4),
             (ErrorCode::ZoneNotManaged, 4),
             (ErrorCode::ApplyFailed, 5),
             (ErrorCode::Timeout, 6),
+            (ErrorCode::SiteConflict, 3),
+            (ErrorCode::Unsupported, 2),
             (ErrorCode::DaemonUnreachable, 6),
             (ErrorCode::Unknown, 1),
         ];
@@ -192,6 +209,15 @@ mod tests {
             error,
             DaemonError::new(ErrorCode::Unknown, "too many routes")
         );
+    }
+
+    #[test]
+    fn details_are_optional_and_round_trip() {
+        let details = Map::from_iter([("stored".to_owned(), Value::Bool(true))]);
+        let error = DaemonError::new(ErrorCode::Timeout, "too slow").with_details(details);
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["details"], serde_json::json!({ "stored": true }));
+        assert_eq!(serde_json::from_value::<DaemonError>(json).unwrap(), error);
     }
 
     #[test]

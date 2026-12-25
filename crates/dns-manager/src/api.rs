@@ -111,7 +111,7 @@ mod tests {
     fn fields_and_codes_of_a_newer_daemon_are_accepted() {
         let text = r#"{"ok":true,"data":{"version":"9","new":1},"meta":{}}"#;
         assert_eq!(parse::<VersionReport>(text).unwrap().unwrap().version, "9");
-        let text = r#"{"ok":false,"error":{"code":"new-code","message":"m","details":{}}}"#;
+        let text = r#"{"ok":false,"error":{"code":"new-code","message":"m","new":{}}}"#;
         let error = parse::<VersionReport>(text).unwrap().unwrap_err();
         assert_eq!(error, DaemonError::new(ErrorCode::Unknown, "m"));
         assert!(parse::<VersionReport>("Not Found").is_err());

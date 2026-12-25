@@ -31,11 +31,55 @@ pub fn managed_zones(
     stored.chain(configured).collect()
 }
 
+/// Hosts that the daemon owns in every Zone (ADR-0008).
+pub const RESERVED_LABELS: [&str; 2] = ["ca", "status"];
+
+/// Whether `hostname` is a Reserved Host of one of the Zones.
+pub fn is_reserved(hostname: &Hostname, zones: &BTreeMap<Hostname, TlsMode>) -> bool {
+    let Some((first, rest)) = hostname.as_str().split_once('.') else {
+        return false;
+    };
+    RESERVED_LABELS.contains(&first) && zones.keys().any(|zone| zone.as_str() == rest)
+}
+
+/// The Zone that `hostname` is in: the longest one that is the name itself or ends it (ADR-0008).
+pub fn zone_of<'a>(
+    hostname: &Hostname,
+    zones: &'a BTreeMap<Hostname, TlsMode>,
+) -> Option<(&'a Hostname, TlsMode)> {
+    let ends_it = |zone: &Hostname| {
+        let below = hostname.as_str().strip_suffix(zone.as_str());
+        below.is_some_and(|below| below.is_empty() || below.ends_with('.'))
+    };
+    let zones = zones.iter().filter(|(zone, _)| ends_it(zone));
+    let longest = zones.max_by_key(|(zone, _)| zone.as_str().len());
+    longest.map(|(zone, tls)| (zone, *tls))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Map;
 
     use super::*;
+
+    #[test]
+    fn a_name_is_in_the_longest_zone_that_ends_it() {
+        let name = |name: &str| name.parse::<Hostname>().unwrap();
+        let zones = BTreeMap::from([
+            (name("a.test"), TlsMode::Internal),
+            (name("deep.a.test"), TlsMode::HttpOnly),
+        ]);
+        for (hostname, zone) in [
+            ("a.test", Some("a.test")),
+            ("x.y.a.test", Some("a.test")),
+            ("x.deep.a.test", Some("deep.a.test")),
+            ("xa.test", None),
+            ("b.test", None),
+        ] {
+            let found = zone_of(&name(hostname), &zones).map(|(zone, _)| zone.as_str());
+            assert_eq!(found, zone, "{hostname}");
+        }
+    }
 
     #[test]
     fn managed_zones_are_the_union_and_the_configuration_wins() {

@@ -14,6 +14,7 @@ pub mod net;
 pub mod paths;
 pub mod proxy;
 pub mod reconcile;
+pub mod registry;
 pub mod service;
 pub mod state;
 pub mod time;

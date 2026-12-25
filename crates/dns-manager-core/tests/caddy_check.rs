@@ -358,8 +358,8 @@ async fn only_new_and_changed_routes_are_checked_alone_and_bad_ones_are_remember
         left_out(&checked),
         [("bad.myapp.test", ErrorCode::ApplyFailed)]
     );
-    // The baseline, the whole file, no Route, `bad` and `web` alone, and the rest.
-    assert_eq!(fake.take().len(), 6);
+    // The baseline, the whole file, the Zone pages, no Route, `bad` and `web` alone, and the rest.
+    assert_eq!(fake.take().len(), 7);
 
     // Remembered, so the rest is all there is to check.
     assert_eq!(host.render(&state).await, checked);
@@ -382,4 +382,72 @@ async fn a_check_that_does_not_happen_blames_no_route() {
     assert_eq!(error.code, ErrorCode::Timeout);
     assert_eq!(fake.take().len(), 2);
     assert_eq!(fs::read_dir(host.check_dir()).unwrap().count(), 0);
+}
+
+/// A site of the user on another port clashes with a Zone page over the certificate of its name.
+#[tokio::test]
+async fn a_zone_page_that_caddy_refuses_is_left_out_and_blocks_nothing() {
+    for (site, refused) in [
+        ("myapp.test:8443", "myapp.test"),
+        ("*.myapp.test:8443", "*.myapp.test"),
+    ] {
+        let host = host(&format!("{site} {{\n\trespond \"mine\"\n}}"));
+        let checked = host.render(&desired(THREE)).await;
+        assert_eq!(checked.file.refused_pages, [refused.to_owned()].into());
+        assert_eq!(left_out(&checked), [], "{site}");
+        assert_eq!(served(&checked).len(), 3, "{site}");
+        let checked = host.render(&desired(&[])).await;
+        assert_eq!(checked.file.refused_pages, [refused.to_owned()].into());
+    }
+}
+
+/// The Route on the Zone's own name is left out, and the page does not take the name instead.
+#[tokio::test]
+async fn a_route_on_a_refused_name_does_not_bring_it_back() {
+    // The user's wildcard site leaves the page nothing but the Zone's own name.
+    let host =
+        host("myapp.test:8443 {\n\trespond \"mine\"\n}\n*.myapp.test {\n\trespond \"mine\"\n}");
+    let mut state = desired(THREE);
+    state.routes.insert(name("myapp.test"), route(3003));
+    let checked = host.render(&state).await;
+    assert_eq!(left_out(&checked), [("myapp.test", ErrorCode::ApplyFailed)]);
+    assert_eq!(served(&checked).len(), 3);
+    assert!(!checked.file.artifact.contents().contains("# Zone "));
+    assert_eq!(host.render(&state).await, checked);
+}
+
+#[tokio::test]
+async fn a_site_of_the_user_wins_on_a_reserved_host_under_a_wildcard_route() {
+    let host = host("ca.myapp.test {\n\trespond \"mine\"\n}");
+    let mut state = desired(&[]);
+    let mut wildcard = route(3000);
+    wildcard.options.wildcard = true;
+    state.routes.insert(name("myapp.test"), wildcard);
+    let checked = host.render(&state).await;
+    assert_eq!(left_out(&checked), []);
+    let contents = checked.file.artifact.contents();
+    assert!(contents.contains("\nstatus.myapp.test {"), "{contents}");
+    assert!(!contents.contains("ca.myapp.test"), "{contents}");
+}
+
+/// A caller of `caddy` that is killed has not judged the file.
+#[tokio::test]
+async fn a_killed_caddy_rejects_nothing() {
+    let program = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/killed-caddy");
+    let adapt = CaddyAdapt::with_program(program, Duration::from_secs(30));
+    let error = adapt.adapt(Path::new("Caddyfile")).await.unwrap_err();
+    assert!(matches!(error, AdaptError::Failed(_)), "{error:?}");
+
+    let host = host_with(Arc::new(adapt), "");
+    let error = host.check.render(&desired(THREE)).await.unwrap_err();
+    assert!(error.message.contains("killed"), "{error}");
+}
+
+#[tokio::test]
+async fn what_a_killed_daemon_left_of_a_check_is_removed() {
+    let host = host("import sites/*.caddy");
+    fs::create_dir_all(host.check_dir()).unwrap();
+    fs::write(host.check_dir().join("Caddyfile"), "secret").unwrap();
+    // This Caddyfile is not copied, so nothing else would replace the file.
+    host.render(&desired(THREE)).await;
 }
