@@ -1,6 +1,7 @@
 //! From `register` to what a browser gets from Caddy: the scenarios of plan §10.
 
 use std::fs;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use hickory_resolver::proto::op::ResponseCode;
@@ -19,6 +20,8 @@ const API: &str = "api.myapp.test";
 const WEB: &str = "web.myapp.test";
 /// Short enough to wait for.
 const AUDIT: Duration = Duration::from_secs(2);
+/// Longer than the `min_apply_interval` of the fixtures.
+const PAST_MIN_APPLY: Duration = Duration::from_secs(6);
 /// How long the daemon collects changes that keep coming, before it applies them.
 const LONGEST_BURST: Duration = Duration::from_millis(500);
 
@@ -163,6 +166,12 @@ fn a_wildcard_site_of_the_user_does_not_take_the_certificate_of_a_route() {
         // The daemon applies the Caddy file again with a new Route.
         register(host, WEB, 8081);
 
+        // The daemon has seen the site of the user.
+        let caddy_file = fs::read_to_string(CADDY_FILE).unwrap();
+        assert!(
+            caddy_file.contains("tls force_automate"),
+            "[caddy] {caddy_file}"
+        );
         for name in [API, WEB] {
             let url = format!("https://{name}/");
             wait_for_page(&url, 200, &format!("api saw {name}"));
@@ -194,6 +203,7 @@ fn a_broken_caddyfile_leaves_caddy_running_and_is_named_until_it_is_repaired() {
         let report = route(host, WEB);
         assert_eq!(report["state"], "failed", "{report}");
         assert_eq!(report["applied"], false, "{report}");
+        assert_eq!(report["error"]["code"], "apply-failed", "{report}");
         let message = report["error"]["message"].as_str().unwrap();
         assert!(message.contains(CADDYFILE), "{report}");
         assert_eq!(host.systemd.state(CADDY).0, "active", "[caddy]");
@@ -254,6 +264,10 @@ fn a_change_of_a_route_does_not_restart_dnsmasq() {
         register(host, API, 8081);
         register(host, API, 8082);
         assert_app(Machine::Host, API, "web");
+        // A restart would be held back until `min_apply_interval` has passed since the last one, and
+        // unregistering would take its reason away. Nothing tells that none is coming, so wait.
+        thread::sleep(PAST_MIN_APPLY);
+        assert_eq!(host.systemd.starts(DNSMASQ), starts, "[dnsmasq] restarted");
         host.data(User::Operator, &["unregister", API, "--json"]);
 
         assert_eq!(host.systemd.starts(DNSMASQ), starts, "[dnsmasq] restarted");
@@ -392,7 +406,7 @@ fn doctor_is_all_green_with_routes_and_names_what_breaks_them() {
         let status = host.status();
         assert_eq!(status["routes"]["failed"], 1, "[daemon: status] {status}");
 
-        // And a Caddy that does not run, for longer than until the next audit.
+        // And a Caddy that does not run. The audit, which would start it, is a minute away.
         host.systemd.run(Job::Stop, CADDY);
         assert_eq!(failed_checks(host), ["units", "routes"]);
     });

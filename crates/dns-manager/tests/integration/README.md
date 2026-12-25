@@ -43,7 +43,7 @@ The message starts with the subsystem and the artifact, such as `[dnsmasq: /etc/
 | dnsmasq | real, on port 53, reading `/etc/dnsmasq.conf` |
 | Caddy | real, on ports 80 and 443, as the user `caddy`, with the XDG directories and the admin socket of Arch. It issues certificates with its own local authority |
 | Caddyfile | a fixture: the admin socket, a site for every other HTTP name, `conf.d`, and `skip_install_trust`, which the file of Arch does not have |
-| Clients | `curl` and `openssl s_client`, on the host and on the LAN device. Names are resolved by dnsmasq |
+| Clients | `curl` on the host and on the LAN device, and `openssl s_client` for the WebSocket, on the host only. Names are resolved by dnsmasq |
 | Apps behind Routes | threads of the test that speak just enough HTTP, and echo on an upgraded connection. No WebSocket frames |
 | Interface | one end of a veth pair called `lan0`. The other end is in the namespace of the LAN device |
 | systemd-resolved | only its sockets on `127.0.0.53:53`, which dnsmasq must not claim |
@@ -51,7 +51,7 @@ The message starts with the subsystem and the artifact, such as `[dnsmasq: /etc/
 | **systemd** | **a stand-in** (`systemd.rs`) that starts, stops, reloads, and enables the three services |
 | A Milestone 1 host | `bootstrap` of this version while Caddy is not installed, with the version of its record set back to 1. The programs of Milestone 1 do not run |
 
-The stand-in reads no unit file. What it runs follows the units: for Caddy `caddy validate` before the start, `caddy run`, and `caddy reload --force`, and `sd_notify` for readiness. These were written from what is known about the unit of Arch, not read from an installed package. The stand-in keeps systemd's limit of 5 starts in 10 seconds, and lets the daemon's user only reload and restart dnsmasq and Caddy, as the polkit rule does.
+The stand-in reads no unit file. What it runs follows the units: for Caddy `caddy validate` before the start, `caddy run`, and `caddy reload --force`, and `sd_notify` for readiness. These were written from what is known about the unit of Arch, not read from an installed package. The stand-in keeps systemd's default limit of 5 starts in 10 seconds for every service, and applies no sandbox. The unit of Caddy on Arch differs in both: an archived copy of it has `StartLimitBurst=10`, `StartLimitIntervalSec=14400`, `ProtectSystem=strict`, and `MemoryDenyWriteExecute`. The stand-in lets the daemon's user only reload and restart dnsmasq and Caddy, as the polkit rule does.
 
 So the suite does **not** test:
 
