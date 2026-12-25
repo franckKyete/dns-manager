@@ -94,17 +94,19 @@ pub(super) fn register(
     // The port of another machine is none of the ports here.
     let local = upstream::on_this_host(&new_upstream, state.node.advertised_address);
     let mut reserve = false;
+    let mut overridden = false;
     if request.allocate_port {
-        // The Owner keeps the port that the Route already has, or that it reserved for the name.
-        let kept = own
-            .filter(|_| local)
-            .map(|route| route.upstream.port)
-            .filter(|port| {
-                let allocation = state.port_allocations.get(port);
-                allocation.is_some_and(|a| ports::owns(a, caller.uid, label))
-                    && !context.config.ports.reserved.contains(port)
-            })
-            .or_else(|| ports::reserved_for(state, context, caller.uid, label, &hostname));
+        // The Owner keeps what it reserved for the name, as `port allocate` answers it, and else
+        // a reserved port that the Route already has.
+        let current = || {
+            let port = own.filter(|_| local)?.upstream.port;
+            let allocation = state.port_allocations.get(&port)?;
+            let kept = ports::owns(allocation, caller.uid, label)
+                && !context.config.ports.reserved.contains(&port);
+            kept.then_some(port)
+        };
+        let kept =
+            ports::reserved_for(state, context, caller.uid, label, &hostname).or_else(current);
         new_upstream.port = if let Some(port) = kept {
             port
         } else {
@@ -115,10 +117,14 @@ pub(super) fn register(
         && let Some(allocation) = state.port_allocations.get(&new_upstream.port)
         && !ports::owns(allocation, caller.uid, label)
     {
-        let message = format!("port {} is reserved by another Owner", new_upstream.port);
-        return Err(DaemonError::new(ErrorCode::PortConflict, message).with_hint(
+        // An override takes away the Route that holds the reservation, and it goes with that.
+        overridden = own.is_none() && ports::only_user(state, new_upstream.port, &hostname);
+        if !overridden {
+            let message = format!("port {} is reserved by another Owner", new_upstream.port);
+            return Err(DaemonError::new(ErrorCode::PortConflict, message).with_hint(
             "use another port; your own reservation needs the same `--label` as when you made it",
         ));
+        }
     }
     let same_upstream = same_as_stored(&new_upstream);
     let allocated = request.allocate_port.then_some(new_upstream.port);
@@ -170,6 +176,9 @@ pub(super) fn register(
     let port = route.upstream.port;
     let previous = existing.map(|route| route.upstream.port);
     let mut state = state.clone();
+    if overridden {
+        state.port_allocations.remove(&port);
+    }
     if reserve {
         ports::insert(&mut state, context, port, label, Some(hostname.clone()));
     }

@@ -747,3 +747,51 @@ fn only_unused_reservations_older_than_an_hour_are_released() {
     let kept: Vec<u16> = state.port_allocations.into_keys().collect();
     assert_eq!(kept, [used]);
 }
+
+#[test]
+fn allocate_and_register_agree_on_the_port_of_a_name() {
+    let mut registry = Registry::new();
+    let other = registry.port(ALICE, &allocate(None)).unwrap();
+    registry
+        .register(ALICE, &on_port("api.a.test", other))
+        .unwrap();
+    let named = registry.port(ALICE, &allocate(Some("api.a.test"))).unwrap();
+    assert_ne!(named, other);
+    let request = Request::Register(allocating("api.a.test"));
+    assert_eq!(registry.port(ALICE, &request).unwrap(), named);
+    assert_eq!(registry.route("api.a.test").upstream.port, named);
+}
+
+#[test]
+fn an_override_takes_the_reservation_that_only_its_route_used() {
+    let mut registry = Registry::new();
+    let port = registry
+        .port(ALICE, &Request::Register(allocating("api.a.test")))
+        .unwrap();
+    let request = Registration {
+        override_owner: true,
+        ..on_port("api.a.test", port)
+    };
+    registry
+        .register(ALICE, &on_port("web.a.test", port))
+        .unwrap();
+    // Another Route of the Owner still uses it.
+    assert_eq!(registry.refused(ROOT, &request), ErrorCode::PortConflict);
+    registry.unregister(ALICE, "web.a.test").unwrap();
+    registry.register(ROOT, &request).unwrap();
+    assert!(registry.reserved().is_empty());
+}
+
+#[test]
+fn a_user_holds_at_most_64_reservations_without_a_route() {
+    let mut registry = Registry::new();
+    for _ in 0..64 {
+        registry.port(ALICE, &allocate(None)).unwrap();
+    }
+    let error = registry.port(ALICE, &allocate(None)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PortUnavailable);
+    assert!(error.hint.unwrap().contains("port release"));
+    // Others still get theirs, and a reservation that comes with a Route does not count.
+    registry.port(BOB, &allocate(None)).unwrap();
+    registry.register(ALICE, &allocating("api.a.test")).unwrap();
+}

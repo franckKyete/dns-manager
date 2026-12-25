@@ -662,7 +662,10 @@ async fn the_audit_releases_an_old_reservation_that_nothing_listens_on() {
     }
     daemon.network.0.lock().unwrap().insert(second);
 
-    daemon.reconciler.release_unused_ports().await;
+    // Before the audit is due, nothing is released.
+    daemon.run_for(60_000).await;
+    assert_eq!(daemon.stored().port_allocations.len(), 3);
+    daemon.run_for(3_600_000).await;
     let kept: Vec<u16> = daemon.stored().port_allocations.into_keys().collect();
     assert_eq!(kept, [second, young]);
 }

@@ -920,6 +920,10 @@ mod tests {
         async fn capture(&self) -> Result<NetworkSnapshot> {
             Ok(NetworkSnapshot::default())
         }
+
+        async fn listening_ports(&self) -> Result<std::collections::BTreeSet<u16>> {
+            Ok(std::collections::BTreeSet::new())
+        }
     }
 
     fn reconciler() -> Reconciler {

@@ -44,6 +44,10 @@ impl NetworkSource for NoNetwork {
     async fn capture(&self) -> Result<NetworkSnapshot> {
         Ok(NetworkSnapshot::default())
     }
+
+    async fn listening_ports(&self) -> Result<BTreeSet<u16>> {
+        Ok(BTreeSet::new())
+    }
 }
 
 /// A proxy whose reload waits while the gate is shut, and fails for a Route named `bad.<zone>`.

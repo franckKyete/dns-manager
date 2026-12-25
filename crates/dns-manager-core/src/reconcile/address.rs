@@ -19,10 +19,8 @@ use crate::net::{NetworkSnapshot, Selection, listening, select};
 pub trait NetworkSource: Send + Sync {
     async fn capture(&self) -> Result<NetworkSnapshot>;
 
-    /// The TCP ports that something on this host listens on. None, unless the source can tell.
-    async fn listening_ports(&self) -> Result<BTreeSet<u16>> {
-        Ok(BTreeSet::new())
-    }
+    /// The TCP ports that something on this host listens on.
+    async fn listening_ports(&self) -> Result<BTreeSet<u16>>;
 }
 
 /// The network state of this machine.

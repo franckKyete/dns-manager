@@ -17,6 +17,8 @@ use crate::time::Timestamp;
 
 /// How long a reservation that no Route ever used is kept.
 const UNUSED_FOR_SECONDS: i64 = 60 * 60;
+/// How many reservations without a Route a user can hold, so that none takes the whole range.
+const MAX_UNUSED_PER_USER: usize = 64;
 
 pub(super) fn allocate(
     state: &State,
@@ -36,6 +38,13 @@ pub(super) fn allocate(
             port: Some(port),
             state: None,
         });
+    }
+    let unused = state.port_allocations.values();
+    let unused = unused.filter(|a| a.owner.uid == uid && a.route_id.is_none());
+    if unused.count() >= MAX_UNUSED_PER_USER {
+        let message = format!("you hold {MAX_UNUSED_PER_USER} reservations that no Route uses");
+        return Err(DaemonError::new(ErrorCode::PortUnavailable, message)
+            .with_hint("release one with `dns-manager port release`"));
     }
     let port = find(state, context, hostname.as_ref())?;
     let mut state = state.clone();
@@ -196,6 +205,12 @@ pub fn release_unused(state: &State, now: Timestamp, listening: &BTreeSet<u16>) 
         .port_allocations
         .retain(|port, allocation| !unused(port, allocation));
     Some(changed)
+}
+
+/// Whether the Route of `hostname` is the one that sends to `port` of this host.
+pub(super) fn only_user(state: &State, port: u16, hostname: &Hostname) -> bool {
+    let mut users = users(state, port);
+    users.next().is_some_and(|(name, _)| name == hostname) && users.next().is_none()
 }
 
 /// The Routes that send to `port` of this host.
