@@ -6,7 +6,7 @@ use super::dnsmasq_conf::MARKER;
 use super::files::{Dir, Meta};
 use super::manifest::{AppendLine, Entry, Manifest, Record};
 use super::plan::{Change, Plan};
-use super::{Host, Target, sha256_hex};
+use super::{Host, Target, caddyfile, sha256_hex};
 use crate::accounts::Account;
 use crate::error::{DaemonError, ErrorCode, Result};
 
@@ -21,6 +21,19 @@ pub async fn apply(host: &Host, plan: &Plan) -> Result<()> {
     }
     if plan.changes.is_empty() {
         return Ok(());
+    }
+
+    // Before the first change, so that a Caddyfile that cannot take the line leaves the host as it
+    // was.
+    for change in &plan.changes {
+        if let Change::AppendLine {
+            path: Target::Caddyfile,
+            before: Some(before),
+            ..
+        } = change
+        {
+            caddyfile::check(host, before).await?;
+        }
     }
 
     for change in &plan.changes {
@@ -87,18 +100,22 @@ fn note(host: &Host, record: &Record, manifest: &mut Manifest, change: &Change) 
         } => {
             let sha256_before = before.as_deref().map(sha256_hex);
             if manifest
-                .append()
+                .append(*path)
                 .is_some_and(|known| known.sha256_before == sha256_before)
             {
                 return Ok(());
             }
             // The administrator replaced the file since the last run. Teardown must return to the
             // file as it is now; the older backup stays on disk.
-            manifest.forget_append();
+            manifest.forget_append(*path);
             let backup = match before {
                 Some(before) => {
                     let (dir, name) = parent(host, *path)?;
-                    let mode = dir.read(&name)?.map_or(0o600, |(_, meta)| meta.mode);
+                    let mode = match path {
+                        // May hold secrets, and the backup is in a directory others can enter.
+                        Target::Caddyfile => 0o600,
+                        _ => dir.read(&name)?.map_or(0o600, |(_, meta)| meta.mode),
+                    };
                     Some(record.back_up(*path, before, mode)?)
                 }
                 None => None,
@@ -118,6 +135,9 @@ fn note(host: &Host, record: &Record, manifest: &mut Manifest, change: &Change) 
             unit: (*unit).into(),
         },
         Change::RestartUnit { unit } => Entry::UnitRestart {
+            unit: (*unit).into(),
+        },
+        Change::ReloadUnit { unit } => Entry::UnitReload {
             unit: (*unit).into(),
         },
     };
@@ -156,12 +176,14 @@ async fn execute(host: &Host, change: &Change) -> Result<()> {
         Change::EnableUnit { unit } => host.units.enable(unit).await,
         Change::StartUnit { unit } => host.units.start(unit).await,
         Change::RestartUnit { unit } => host.units.restart(unit).await,
+        Change::ReloadUnit { unit } => host.units.reload(unit).await,
     }
 }
 
-/// Replaces the dnsmasq configuration, if dnsmasq accepts the new one.
+/// Writes a file of the administrator with the added line. The Caddyfile was checked before the
+/// first change; the dnsmasq configuration is checked here, if dnsmasq accepts the new one.
 ///
-/// The check runs on the complete file under a temporary name, so a rejected one is never live.
+/// The check of dnsmasq runs on the complete file under a temporary name, so a rejected one is never live.
 async fn edit(host: &Host, path: Target, before: Option<&[u8]>, after: &[u8]) -> Result<()> {
     let (dir, name) = parent(host, path)?;
     let current = dir.read(&name)?;
@@ -170,6 +192,9 @@ async fn edit(host: &Host, path: Target, before: Option<&[u8]>, after: &[u8]) ->
     }
     let meta = current.map_or(meta(&host.admin, 0o644), |(_, meta)| meta);
     let staged = dir.stage(&name, after, meta)?;
+    if path != Target::DnsmasqConf {
+        return staged.replace();
+    }
     let Err(mut error) = host.syntax_check.run(&staged.path()).await else {
         return staged.replace();
     };
@@ -196,7 +221,7 @@ fn parent(host: &Host, path: Target) -> Result<(Dir, OsString)> {
     Dir::parent_of(&host.path(path))?.ok_or_else(|| missing(path))
 }
 
-fn missing(path: Target) -> DaemonError {
+pub(super) fn missing(path: Target) -> DaemonError {
     DaemonError::new(
         ErrorCode::ApplyFailed,
         format!("the directory of {path} does not exist"),

@@ -54,8 +54,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 IPAddressAllow=localhost
 IPAddressDeny=any
 
-# The one narrow writable location outside the state directory
+# The narrow writable locations outside the state directory
 ReadWritePaths=/etc/dnsmasq.d/dns-manager
+# With `-`, the daemon also starts on a host without Caddy
+ReadWritePaths=-/etc/caddy/dns-manager
 
 [Install]
 WantedBy=multi-user.target

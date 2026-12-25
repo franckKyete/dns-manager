@@ -7,6 +7,7 @@
 //! Applying runs as root; inspecting and planning write nothing and work without privileges.
 
 mod apply;
+mod caddyfile;
 mod dnsmasq_conf;
 mod files;
 mod inspect;
@@ -35,6 +36,7 @@ use crate::accounts::Account;
 use crate::dns::validate::SyntaxCheck;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::paths::Paths;
+use crate::proxy::adapt::{self, Adapt, CaddyAdapt};
 use crate::service::traits::UnitController;
 use files::Meta;
 
@@ -50,6 +52,8 @@ pub struct Host {
     /// Owns the system's files and must run the changes: root, except in tests.
     pub admin: Account,
     pub syntax_check: SyntaxCheck,
+    /// Checks the Caddyfile. Never `caddy validate`, which opens log files (ADR-0007).
+    pub adapt: Arc<dyn Adapt>,
 }
 
 impl Host {
@@ -65,6 +69,7 @@ impl Host {
                 gid: 0,
             },
             syntax_check: SyntaxCheck::new(SYNTAX_CHECK_TIMEOUT),
+            adapt: Arc::new(CaddyAdapt::new(SYNTAX_CHECK_TIMEOUT)),
         }
     }
 
@@ -106,6 +111,20 @@ pub enum Target {
     DropIn,
     #[serde(rename = "/var/lib/dns-manager")]
     StateDir,
+    #[serde(rename = "/etc/caddy")]
+    CaddyDir,
+    #[serde(rename = "/etc/caddy/Caddyfile")]
+    Caddyfile,
+    /// The Managed Directory of Caddy.
+    #[serde(rename = "/etc/caddy/dns-manager")]
+    CaddyManagedDir,
+    /// The copy of the Caddyfile that is checked before the edit goes live. It never exists under
+    /// this name, only under the temporary one next to it, like the next one.
+    #[serde(rename = "/etc/caddy/Caddyfile.check")]
+    CaddyfileCheck,
+    /// The sample site that the check imports.
+    #[serde(rename = "/etc/caddy/dns-manager-sample")]
+    CaddySample,
 }
 
 impl Target {
@@ -117,11 +136,23 @@ impl Target {
             Self::ManagedDir => "/etc/dnsmasq.d/dns-manager",
             Self::DropIn => "/etc/dnsmasq.d/dns-manager/dns-manager.conf",
             Self::StateDir => "/var/lib/dns-manager",
+            Self::CaddyDir => "/etc/caddy",
+            Self::Caddyfile => adapt::CADDYFILE,
+            Self::CaddyManagedDir => "/etc/caddy/dns-manager",
+            Self::CaddyfileCheck => "/etc/caddy/Caddyfile.check",
+            Self::CaddySample => "/etc/caddy/dns-manager-sample",
         }
     }
 
     const fn is_dir(self) -> bool {
-        matches!(self, Self::DropInParent | Self::ManagedDir | Self::StateDir)
+        matches!(
+            self,
+            Self::DropInParent
+                | Self::ManagedDir
+                | Self::StateDir
+                | Self::CaddyDir
+                | Self::CaddyManagedDir
+        )
     }
 }
 
@@ -160,12 +191,21 @@ mod tests {
         assert_eq!(paths.state_dir, paths.host(Target::StateDir.as_str()));
         let live = DropInFiles::new(&paths).live();
         assert_eq!(live, paths.host(Target::DropIn.as_str()));
+        assert_eq!(
+            paths.caddy_dir,
+            paths.host(Target::CaddyManagedDir.as_str())
+        );
         for target in [
             Target::DnsmasqConf,
             Target::DropInParent,
             Target::ManagedDir,
             Target::DropIn,
             Target::StateDir,
+            Target::CaddyDir,
+            Target::Caddyfile,
+            Target::CaddyManagedDir,
+            Target::CaddyfileCheck,
+            Target::CaddySample,
         ] {
             assert_eq!(serde_json::to_value(target).unwrap(), target.as_str());
         }

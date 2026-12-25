@@ -5,13 +5,15 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use super::dnsmasq_conf::{INCLUDE_LINE, with_include};
-use super::inspect::Inspection;
+use super::dnsmasq_conf::{INCLUDE_LINE, with_line};
+use super::inspect::{ConfFile, Inspection};
 use super::manifest::Record;
 use super::{Host, Target, unified_diff};
 use crate::accounts::{Account, SERVICE_USER};
 use crate::dns::render::HEADER;
 use crate::error::{DaemonError, ErrorCode, Result};
+use crate::proxy::adapt::{IMPORT_LINE, imports_caddy_file};
+use crate::service::traits::UnitState;
 use crate::service::units;
 
 const DIR_MODE: u32 = 0o755;
@@ -58,6 +60,10 @@ pub enum Change {
     RestartUnit {
         unit: &'static str,
     },
+    /// The same for Caddy, which is never restarted: that would take its sites down (ADR-0007).
+    ReloadUnit {
+        unit: &'static str,
+    },
 }
 
 impl Change {
@@ -99,6 +105,9 @@ impl fmt::Display for Change {
             Self::RestartUnit { unit } => {
                 write!(f, "restart {unit}, so that it reads the configuration")
             }
+            Self::ReloadUnit { unit } => {
+                write!(f, "reload {unit}, so that it reads the configuration")
+            }
         }
     }
 }
@@ -109,6 +118,26 @@ pub struct Plan {
     pub changes: Vec<Change>,
     /// What has to be fixed before the plan can be applied.
     pub blockers: Vec<DaemonError>,
+    /// What the plan leaves out, and how to get it.
+    pub notes: Vec<String>,
+}
+
+impl Plan {
+    /// Whether the plan changes anything for Caddy. A daemon that runs meanwhile has to be
+    /// restarted, because its sandbox only then lets it write to the new Managed Directory.
+    pub fn changes_caddy(&self) -> bool {
+        self.changes.iter().any(|change| match change {
+            Change::EnsureDir { path, .. } | Change::AppendLine { path, .. } => matches!(
+                path,
+                Target::CaddyDir | Target::CaddyManagedDir | Target::Caddyfile
+            ),
+            Change::EnableUnit { unit }
+            | Change::StartUnit { unit }
+            | Change::RestartUnit { unit }
+            | Change::ReloadUnit { unit } => *unit == units::CADDY,
+            Change::CreateFile { .. } => false,
+        })
+    }
 }
 
 /// Compares the host with what the daemon needs.
@@ -116,6 +145,7 @@ pub fn plan(host: &Host, inspection: &Inspection) -> Result<Plan> {
     let mut plan = Plan {
         changes: Vec::new(),
         blockers: Vec::new(),
+        notes: Vec::new(),
     };
     for conflict in &inspection.conflicts {
         plan.blockers.push(blocker(
@@ -132,14 +162,23 @@ pub fn plan(host: &Host, inspection: &Inspection) -> Result<Plan> {
         }
     };
 
-    plan.files(host, inspection)?;
-    plan.units(inspection, interrupted);
+    let service_user = plan.service_user(host);
+    plan.dnsmasq_files(host, inspection, &service_user)?;
+    let caddy = plan.caddy_state(inspection);
+    if caddy.is_some() {
+        plan.caddy_files(host, inspection, &service_user)?;
+    }
+    // The units after all files, dnsmasq first.
+    plan.dnsmasq_unit(inspection, interrupted);
+    if let Some(state) = &caddy {
+        plan.caddy_unit(state, interrupted);
+    }
     Ok(plan)
 }
 
 impl Plan {
-    fn files(&mut self, host: &Host, inspection: &Inspection) -> Result<()> {
-        let service_user = host.service_user.clone().unwrap_or_else(|| {
+    fn service_user(&mut self, host: &Host) -> Account {
+        host.service_user.clone().unwrap_or_else(|| {
             self.blockers.push(blocker(
                 &format!("the user `{SERVICE_USER}` does not exist"),
                 "install the dns-manager package, or copy `packaging/dns-manager.conf` to \
@@ -151,40 +190,97 @@ impl Plan {
                 uid: u32::MAX,
                 gid: u32::MAX,
             }
-        });
+        })
+    }
+
+    fn dnsmasq_files(
+        &mut self,
+        host: &Host,
+        inspection: &Inspection,
+        service_user: &Account,
+    ) -> Result<()> {
         let admin = &host.admin;
-        self.ensure_dir(host, Target::StateDir, &service_user, STATE_DIR_MODE, false)?;
+        self.ensure_dir(host, Target::StateDir, service_user, STATE_DIR_MODE, false)?;
         self.ensure_dir(host, Target::DropInParent, admin, DIR_MODE, false)?;
-        self.ensure_dir(host, Target::ManagedDir, &service_user, DIR_MODE, true)?;
+        self.ensure_dir(host, Target::ManagedDir, service_user, DIR_MODE, true)?;
         if metadata(host, Target::DropIn)?.is_none() {
             self.changes.push(Change::CreateFile {
                 path: Target::DropIn,
                 contents: first_drop_in(),
-                owner: service_user,
+                owner: service_user.clone(),
                 mode: 0o644,
             });
         }
 
-        let conf = &inspection.dnsmasq_conf;
-        let contents = conf.contents.as_deref().unwrap_or_default();
         if !inspection.included {
-            if conf.is_link {
-                self.blockers.push(blocker(
-                    &format!(
-                        "{} is a symbolic link, and those are not edited",
-                        Target::DnsmasqConf
-                    ),
-                    &format!("add this line to the file it points to: {INCLUDE_LINE}"),
-                ));
-            }
-            self.changes.push(Change::AppendLine {
-                path: Target::DnsmasqConf,
-                line: INCLUDE_LINE,
-                before: conf.contents.clone(),
-                after: with_include(contents),
-            });
+            self.append_line(Target::DnsmasqConf, INCLUDE_LINE, &inspection.dnsmasq_conf);
         }
         Ok(())
+    }
+
+    /// The state of `caddy.service`, unless Caddy is to be left alone.
+    fn caddy_state(&mut self, inspection: &Inspection) -> Option<UnitState> {
+        let unit = units::CADDY;
+        let found = inspection.units.iter().find(|(name, _)| *name == unit);
+        let state = match &found?.1 {
+            Ok(state) => state,
+            Err(error) => {
+                self.blockers.push(error.clone());
+                return None;
+            }
+        };
+        let (problem, remedy) = match state.load.as_str() {
+            "not-found" => (
+                "Caddy is not installed",
+                "install it (`sudo pacman -S caddy`)".to_owned(),
+            ),
+            "masked" => (
+                "caddy.service is masked",
+                format!("run `sudo systemctl unmask {unit}`"),
+            ),
+            _ => return Some(state.clone()),
+        };
+        self.notes.push(format!(
+            "{problem}, so only DNS is prepared. Routes need Caddy: {remedy}, and run \
+             `sudo dns-manager bootstrap` again."
+        ));
+        None
+    }
+
+    fn caddy_files(
+        &mut self,
+        host: &Host,
+        inspection: &Inspection,
+        service_user: &Account,
+    ) -> Result<()> {
+        let admin = &host.admin;
+        self.ensure_dir(host, Target::CaddyDir, admin, DIR_MODE, false)?;
+        self.ensure_dir(host, Target::CaddyManagedDir, service_user, DIR_MODE, true)?;
+        match &inspection.caddyfile {
+            Ok(caddyfile) => {
+                let contents = caddyfile.contents.as_deref().unwrap_or_default();
+                if !imports_caddy_file(contents) {
+                    self.append_line(Target::Caddyfile, IMPORT_LINE, caddyfile);
+                }
+            }
+            Err(error) => self.blockers.push(error.clone()),
+        }
+        Ok(())
+    }
+
+    fn append_line(&mut self, path: Target, line: &'static str, file: &ConfFile) {
+        if file.is_link {
+            self.blockers.push(blocker(
+                &format!("{path} is a symbolic link, and those are not edited"),
+                &format!("add this line to the file it points to: {line}"),
+            ));
+        }
+        self.changes.push(Change::AppendLine {
+            path,
+            line,
+            before: file.contents.clone(),
+            after: with_line(file.contents.as_deref().unwrap_or_default(), line),
+        });
     }
 
     /// Unless `strict`, a directory that exists is left as it is.
@@ -220,7 +316,7 @@ impl Plan {
         Ok(())
     }
 
-    fn units(&mut self, inspection: &Inspection, interrupted: bool) {
+    fn dnsmasq_unit(&mut self, inspection: &Inspection, interrupted: bool) {
         let unit = units::DNSMASQ;
         let state = inspection.units.iter().find(|(name, _)| *name == unit);
         let Some((_, state)) = state else { return };
@@ -248,10 +344,15 @@ impl Plan {
             }
             _ => {}
         }
+        // Files of Caddy are none of its business.
         let rereads = self.changes.iter().any(|change| {
             matches!(
                 change,
-                Change::CreateFile { .. } | Change::AppendLine { .. }
+                Change::CreateFile { .. }
+                    | Change::AppendLine {
+                        path: Target::DnsmasqConf,
+                        ..
+                    }
             )
         });
         if !state.enabled {
@@ -261,6 +362,27 @@ impl Plan {
             self.changes.push(Change::StartUnit { unit });
         } else if rereads || interrupted {
             self.changes.push(Change::RestartUnit { unit });
+        }
+    }
+
+    fn caddy_unit(&mut self, state: &UnitState, interrupted: bool) {
+        let unit = units::CADDY;
+        let rereads = self.changes.iter().any(|change| {
+            matches!(
+                change,
+                Change::AppendLine {
+                    path: Target::Caddyfile,
+                    ..
+                }
+            )
+        });
+        if !state.enabled {
+            self.changes.push(Change::EnableUnit { unit });
+        }
+        if !state.is_active() {
+            self.changes.push(Change::StartUnit { unit });
+        } else if rereads || interrupted {
+            self.changes.push(Change::ReloadUnit { unit });
         }
     }
 }

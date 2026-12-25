@@ -44,13 +44,13 @@ impl Includes {
     }
 }
 
-/// The contents with our line at the end.
-pub(super) fn with_include(contents: &[u8]) -> Vec<u8> {
+/// The contents with `added` as a line of its own at the end.
+pub(super) fn with_line(contents: &[u8], added: &str) -> Vec<u8> {
     let mut result = contents.to_vec();
     if !result.is_empty() && !result.ends_with(b"\n") {
         result.push(b'\n');
     }
-    result.extend_from_slice(INCLUDE_LINE.as_bytes());
+    result.extend_from_slice(added.as_bytes());
     result.push(b'\n');
     result
 }
@@ -363,6 +363,7 @@ mod tests {
 
     #[test]
     fn appending_can_be_undone_even_without_a_final_newline() {
+        let with_include = |contents| with_line(contents, INCLUDE_LINE);
         let added = with_include(b"a\nb");
         assert_eq!(added, format!("a\nb\n{INCLUDE_LINE}\n").as_bytes());
         assert_eq!(without_managed_lines(&added).unwrap(), b"a\nb\n");
