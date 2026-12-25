@@ -189,6 +189,8 @@ async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Resu
         let (action, hostname) = match &request {
             Request::Register(registration) => ("register", registration.hostname.clone()),
             Request::Unregister(hostname) => ("unregister", hostname.clone()),
+            // Those about Zones are saved in `zones`.
+            Request::AddZone { name, .. } | Request::RemoveZone(name) => ("zone", name.clone()),
         };
         let result = reconciler.mutate(caller, request).await;
         let (uid, pid) = (cred.uid(), cred.pid());

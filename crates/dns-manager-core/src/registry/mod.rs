@@ -5,10 +5,12 @@ mod routes;
 #[cfg(test)]
 mod tests;
 pub mod upstream;
+mod zones;
 
 use crate::config::Config;
 use crate::domain::hostname::Hostname;
 use crate::domain::upstream::Upstream;
+use crate::domain::zone::TlsMode;
 use crate::error::Result;
 pub use crate::proxy::collisions::UserSites;
 use crate::state::State;
@@ -30,6 +32,14 @@ pub enum Request {
     Register(Registration),
     /// The hostname, as given.
     Unregister(String),
+    /// Adds a Zone at runtime, or changes how one that was added so is served. For administrators.
+    AddZone {
+        /// As given.
+        name: String,
+        tls: TlsMode,
+    },
+    /// Removes a Zone that was added at runtime, by its name as given. For administrators.
+    RemoveZone(String),
 }
 
 /// Everything that `register` is asked for. Nothing in it is checked yet.
@@ -85,7 +95,7 @@ pub struct Context<'a> {
 /// The result of a request that is allowed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
-    /// The hostname of the request, parsed.
+    /// The hostname of the request, or the name of its Zone, parsed.
     pub hostname: Hostname,
     /// The new state. `None` if the request asks for what is already so.
     pub state: Option<State>,
@@ -96,5 +106,7 @@ pub fn apply(state: &State, context: &Context<'_>, request: &Request) -> Result<
     match request {
         Request::Register(registration) => routes::register(state, context, registration),
         Request::Unregister(hostname) => routes::unregister(state, context, hostname),
+        Request::AddZone { name, tls } => zones::add(state, context, name, *tls),
+        Request::RemoveZone(name) => zones::remove(state, context, name),
     }
 }

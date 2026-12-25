@@ -24,7 +24,7 @@ use crate::diagnostics::status::{
 use crate::domain::hostname::Hostname;
 use crate::domain::node::NodeState;
 use crate::domain::route::Route;
-use crate::domain::zone::managed_zones;
+use crate::domain::zone::{ManagedZone, managed_zones, zones_with_sources};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::{Event, EventBus, SubsystemId};
 use crate::net::{NetworkSnapshot, Selection, SelectionReason};
@@ -60,6 +60,9 @@ pub struct Setup {
     pub network: Arc<dyn NetworkSource>,
     pub events: EventBus,
 }
+
+/// The managed Zones, and where each comes from.
+pub type Zones = BTreeMap<Hostname, ManagedZone>;
 
 /// Saves the state, blocking. [`StateStore::save`], except in tests of its failures.
 type Store = dyn Fn(&mut State) -> std::result::Result<(), StateError> + Send + Sync;
@@ -100,6 +103,7 @@ pub struct Reconciler {
 
     lanes: Lanes,
     routes: RouteBook,
+    zones: watch::Sender<Arc<Zones>>,
     units: Arc<dyn UnitController>,
     network: Arc<dyn NetworkSource>,
     status: StatusPublisher,
@@ -137,6 +141,7 @@ pub struct ReconcilerHandle {
     inputs: mpsc::Sender<Input>,
     status: watch::Receiver<Arc<StatusSnapshot>>,
     routes: watch::Receiver<Arc<Routes>>,
+    zones: watch::Receiver<Arc<Zones>>,
     config: watch::Receiver<Arc<Config>>,
 }
 
@@ -165,6 +170,11 @@ impl ReconcilerHandle {
     /// What became of every stored Route. Valid before the Reconciler runs, too.
     pub fn routes(&self) -> watch::Receiver<Arc<Routes>> {
         self.routes.clone()
+    }
+
+    /// Every managed Zone, with where it comes from. Valid before the Reconciler runs, too.
+    pub fn zones(&self) -> watch::Receiver<Arc<Zones>> {
+        self.zones.clone()
     }
 
     /// The running configuration, for whoever has to follow a reload.
@@ -215,6 +225,7 @@ impl Reconciler {
         });
         let routes = RouteBook::new(&state.routes, on_disk);
         status.update(|facts| facts.set_route_counts(routes.counts()));
+        let zones = zones_with_sources(&setup.config.zones, &state.zones);
         let store = setup.store;
         let now = Instant::now();
         Self {
@@ -236,6 +247,7 @@ impl Reconciler {
             audited_at: now,
             lanes,
             routes,
+            zones: watch::Sender::new(Arc::new(zones)),
             units: setup.units,
             network: setup.network,
             status,
@@ -252,6 +264,7 @@ impl Reconciler {
             inputs: self.sender.clone(),
             status: self.status.subscribe(),
             routes: self.routes.subscribe(),
+            zones: self.zones.subscribe(),
             config: self.config.subscribe(),
         }
     }
@@ -444,6 +457,14 @@ impl Reconciler {
     }
 
     fn publish_desired(&mut self) {
+        let sources = zones_with_sources(&self.config.borrow().zones, &self.state.zones);
+        self.zones.send_if_modified(|current| {
+            let changed = **current != sources;
+            if changed {
+                *current = Arc::new(sources);
+            }
+            changed
+        });
         let zones = managed_zones(&self.config.borrow().zones, &self.state.zones);
         let revision = self.state.revision;
         self.routes.set_desired(&self.state.routes);
@@ -800,7 +821,7 @@ impl Reconciler {
                     if let Some(notes) = notes {
                         facts.set_caddyfile_notes(notes);
                     }
-                    facts.record_failed(subsystem, error.clone(), rolled_back);
+                    facts.record_failed(subsystem, revision, error.clone(), rolled_back);
                     facts.set_unit_state(subsystem, unit_state);
                 });
                 self.events.publish(Event::ApplyFailed {

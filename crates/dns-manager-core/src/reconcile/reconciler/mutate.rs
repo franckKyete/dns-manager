@@ -25,6 +25,7 @@ pub struct Mutated {
     /// `false` if the request asked for what is already so. Nothing is saved then, unless an
     /// earlier save had failed.
     pub changed: bool,
+    /// The name of the Zone, for a request about one.
     pub hostname: Hostname,
     /// The stored Route. `None` after it was unregistered.
     pub route: Option<Route>,

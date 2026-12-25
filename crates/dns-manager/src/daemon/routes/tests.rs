@@ -48,6 +48,8 @@ impl NetworkSource for NoNetwork {
 
 /// A proxy whose reload waits while the gate is shut, and fails for a Route named `bad.<zone>`.
 struct Proxy {
+    /// The same fake stands in for DNS.
+    id: SubsystemId,
     open: watch::Sender<bool>,
     live: Mutex<String>,
     good: Mutex<String>,
@@ -60,10 +62,11 @@ struct Proxy {
 #[async_trait]
 impl Subsystem for Proxy {
     fn id(&self) -> SubsystemId {
-        SubsystemId::Proxy
+        self.id
     }
     fn input_changed(&self, before: &DesiredState, after: &DesiredState) -> bool {
-        before.routes != after.routes || before.zones != after.zones
+        before.zones != after.zones
+            || (self.id == SubsystemId::Proxy && before.routes != after.routes)
     }
     fn min_interval(&self, _: &NetworkConfig) -> Duration {
         Duration::ZERO
@@ -73,9 +76,18 @@ impl Subsystem for Proxy {
         names.map(|name| name.parse().unwrap()).collect()
     }
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
-        let lines = desired.routes.iter();
-        let lines = lines.map(|(name, route)| format!("{name} {}\n", route.upstream.port));
-        Ok(Artifact::new(lines.collect::<String>()).into())
+        // Only the Zones besides that of config.toml, to keep the other tests short.
+        let zones = desired
+            .zones
+            .keys()
+            .filter(|zone| zone.as_str() != "a.test");
+        let mut contents: String = zones.map(|zone| format!("{zone}\n")).collect();
+        if self.id == SubsystemId::Proxy {
+            for (name, route) in &desired.routes {
+                contents.push_str(&format!("{name} {}\n", route.upstream.port));
+            }
+        }
+        Ok(Artifact::new(contents).into())
     }
     async fn is_proven(&self) -> Result<bool> {
         Ok(true)
@@ -122,6 +134,7 @@ struct Daemon {
     _root: tempfile::TempDir,
     paths: Paths,
     proxy: Arc<Proxy>,
+    dns: Arc<Proxy>,
     stop: CancellationToken,
 }
 
@@ -163,14 +176,23 @@ async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
     std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
     let group = own_group();
     write_config(&paths.config_file, &group);
+    let dns = Arc::new(Proxy {
+        id: SubsystemId::Dns,
+        open: watch::Sender::new(true),
+        live: Mutex::default(),
+        good: Mutex::default(),
+        on_disk: Vec::new(),
+        broken: false,
+    });
     let proxy = Arc::new(Proxy {
+        id: SubsystemId::Proxy,
         open: watch::Sender::new(true),
         live: Mutex::new(on_disk.join("\n")),
         good: Mutex::new(on_disk.join("\n")),
         on_disk,
         broken,
     });
-    let units = Arc::new(FakeUnits::running(&[units::CADDY]));
+    let units = Arc::new(FakeUnits::running(&[units::CADDY, units::DNSMASQ]));
     let reconciler = Reconciler::new(Setup {
         version: "0".into(),
         config: config::load(&paths.config_file).unwrap(),
@@ -180,7 +202,7 @@ async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
             origin: Origin::Created,
             not_persisted: None,
         },
-        subsystems: vec![proxy.clone()],
+        subsystems: vec![dns.clone(), proxy.clone()],
         units: units.clone(),
         network: Arc::new(NoNetwork),
         events: EventBus::default(),
@@ -212,6 +234,7 @@ async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
         _root: root,
         paths,
         proxy,
+        dns,
         stop,
     }
 }
@@ -452,4 +475,145 @@ async fn after_a_restart_the_first_run_that_succeeds_drops_what_is_not_stored() 
     let daemon = start_over(vec!["old.a.test"], false).await;
     let report = unregister(&daemon, "old.a.test").await.unwrap();
     assert_eq!(report["applied"], true);
+}
+
+async fn add_zone(daemon: &Daemon, name: &str, body: Value, params: WaitParams) -> Result<Value> {
+    let path = params.append_to(&api::zone(name));
+    answer(daemon, move |paths| {
+        client::put(paths, &path, body.to_string(), WAIT)
+    })
+    .await
+}
+
+async fn remove_zone(daemon: &Daemon, name: &str, params: WaitParams) -> Result<Value> {
+    let path = params.append_to(&api::zone(name));
+    answer(daemon, move |paths| client::delete(paths, &path, WAIT)).await
+}
+
+async fn zones(daemon: &Daemon) -> Vec<(String, String, String)> {
+    let list = get(daemon, api::ZONES).await.unwrap();
+    let text = |value: &Value| value.as_str().unwrap().to_owned();
+    let zones = list["zones"].as_array().unwrap().iter();
+    zones
+        .map(|zone| {
+            (
+                text(&zone["name"]),
+                text(&zone["tls"]),
+                text(&zone["source"]),
+            )
+        })
+        .collect()
+}
+
+fn listed(name: &str, tls: &str, source: &str) -> (String, String, String) {
+    (name.into(), tls.into(), source.into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zones_are_added_and_removed_and_their_routes_come_back() {
+    let daemon = start().await;
+    let added = add_zone(&daemon, "B.test", json!({}), WaitParams::default()).await;
+    let added = added.unwrap();
+    assert_eq!(added["name"], "b.test");
+    assert_eq!(added["changed"], true);
+    assert_eq!(added["applied"], true);
+    assert_eq!(
+        zones(&daemon).await,
+        [
+            listed("a.test", "internal", "config"),
+            listed("b.test", "internal", "runtime"),
+        ]
+    );
+    register(&daemon, "api.b.test", 1000).await.unwrap();
+
+    // Nothing to change, and nothing to wait for.
+    let again = add_zone(&daemon, "b.test", json!({}), WaitParams::default()).await;
+    let again = again.unwrap();
+    assert_eq!(
+        (&again["changed"], &again["applied"]),
+        (&json!(false), &json!(true))
+    );
+
+    // A reload of config.toml leaves the added Zone alone.
+    let paths = daemon.paths.clone();
+    spawn_blocking(move || client::post(&paths, api::RELOAD))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(zones(&daemon).await.len(), 2);
+
+    let removed = remove_zone(&daemon, "b.test", WaitParams::default()).await;
+    let removed = removed.unwrap();
+    assert_eq!(
+        (&removed["removed"], &removed["applied"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(zones(&daemon).await.len(), 1);
+    let route = get(&daemon, "/v1/routes/api.b.test").await.unwrap();
+    assert_eq!(route["zone"], Value::Null);
+    assert_eq!(route["upstream"]["port"], 1000);
+    let unknown = remove_zone(&daemon, "b.test", WaitParams::default()).await;
+    assert_eq!(unknown.unwrap()["removed"], false);
+
+    add_zone(
+        &daemon,
+        "b.test",
+        json!({ "tls": "http-only" }),
+        WaitParams::default(),
+    )
+    .await
+    .unwrap();
+    let route = get(&daemon, "/v1/routes/api.b.test").await.unwrap();
+    assert_eq!(route["zone"], "b.test");
+    assert_eq!(route["applied"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zone_change_waits_for_dns_and_for_the_proxy() {
+    let daemon = start().await;
+    for (index, slow) in [&daemon.dns, &daemon.proxy].into_iter().enumerate() {
+        let name = format!("z{index}.test");
+        slow.open.send_replace(false);
+        let late = add_zone(&daemon, &name, json!({}), within(300)).await;
+        assert_stored(&late.unwrap_err(), ErrorCode::Timeout, "is added");
+        let quick = add_zone(&daemon, &name, json!({}), no_wait()).await;
+        assert_eq!(quick.unwrap()["applied"], false);
+        slow.open.send_replace(true);
+        let done = add_zone(&daemon, &name, json!({}), WaitParams::default()).await;
+        assert_eq!(done.unwrap()["applied"], true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zone_that_cannot_be_applied_is_stored_all_the_same() {
+    // The proxy cannot check anything.
+    let daemon = start_over(Vec::new(), true).await;
+    let failed = add_zone(&daemon, "b.test", json!({}), WaitParams::default()).await;
+    let failed = failed.unwrap_err();
+    assert_stored(&failed, ErrorCode::ApplyFailed, "proxy: broken Caddyfile");
+    assert_eq!(zones(&daemon).await.len(), 2);
+    let again = add_zone(&daemon, "b.test", json!({}), WaitParams::default()).await;
+    assert_eq!(again.unwrap_err().code, ErrorCode::ApplyFailed);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zone_of_config_toml_and_a_bad_request_are_refused() {
+    let daemon = start().await;
+    let error = remove_zone(&daemon, "a.test", WaitParams::default()).await;
+    let error = error.unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.hint.unwrap().contains("config.toml"));
+    for (name, body, code) in [
+        (
+            "b.test",
+            json!({ "tls": "custom" }),
+            ErrorCode::InvalidRequest,
+        ),
+        ("test", json!({}), ErrorCode::InvalidHostname),
+        ("ca.a.test", json!({}), ErrorCode::NameReserved),
+    ] {
+        let error = add_zone(&daemon, name, body, WaitParams::default()).await;
+        assert_eq!(error.unwrap_err().code, code, "{name}");
+    }
+    assert_eq!(zones(&daemon).await.len(), 1);
 }

@@ -20,7 +20,7 @@ const MIN_APPLY_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Leaves room for the longest name the daemon adds to a Zone, `status.<zone>`.
-const MAX_ZONE_NAME: usize = 253 - "status.".len();
+pub(crate) const MAX_ZONE_NAME: usize = 253 - "status.".len();
 /// Largest TTL RFC 2181 allows.
 const MAX_TTL: u32 = i32::MAX as u32;
 /// `IFNAMSIZ` without the terminating NUL.

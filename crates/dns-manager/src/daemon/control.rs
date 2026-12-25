@@ -40,6 +40,7 @@ use super::access::{Access, LOOKUP_TIMEOUT, Role};
 use super::doctor::SharedDoctor;
 use super::reload::Reloader;
 use super::routes;
+use super::zones;
 use crate::api::{self, VersionReport};
 
 const SOCKET_MODE: u32 = 0o660;
@@ -282,7 +283,8 @@ impl Api {
             .route(api::DOCTOR, get(doctor))
             .route(api::RELOAD, post(reload))
             .route(api::VERSION, get(version))
-            .merge(routes::router());
+            .merge(routes::router())
+            .merge(zones::router());
         guarded(routes, self.access.clone()).with_state(self)
     }
 }
