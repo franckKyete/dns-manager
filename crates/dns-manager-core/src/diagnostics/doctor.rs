@@ -126,8 +126,8 @@ impl Doctor {
             facts = self.gather().await;
         }
         // Facts from before and after a change contradict each other without anything being wrong.
-        let pending = is_pending(&facts) || self.is_outdated(&facts).await;
-        self.judge(&facts, pending)
+        let outdated = self.is_outdated(&facts).await;
+        self.judge(&facts, outdated)
     }
 
     async fn gather(&self) -> Facts {
@@ -230,12 +230,15 @@ impl Doctor {
     }
 
     /// `pending` means that differences are to be expected, and settle by themselves.
-    fn judge(&self, facts: &Facts, pending: bool) -> DoctorReport {
+    fn judge(&self, facts: &Facts, outdated: bool) -> DoctorReport {
+        let pending = outdated || is_pending(facts);
+        // What Caddy has yet to do is of no concern to DNS, and the other way round.
+        let proxy_pending = outdated || caddy::is_pending(facts);
         let status = &facts.status;
         let checks = vec![
             check("packages", |found| check_packages(found, facts)),
             check("units", |found| {
-                check_units(found, facts, pending);
+                check_units(found, facts, pending, proxy_pending);
             }),
             check("port-53", |found| check_port(found, facts, pending)),
             check("dropin-hash", |found| {
@@ -249,12 +252,14 @@ impl Doctor {
             check("config", |found| check_config(found, facts)),
             check("address", |found| check_address(found, facts)),
             check("ports-80-443", |found| {
-                caddy::check_ports(found, facts, pending);
+                caddy::check_ports(found, facts, proxy_pending);
             }),
             check("caddy-import", |found| {
-                caddy::check_import(found, facts, pending);
+                caddy::check_import(found, facts, proxy_pending);
             }),
-            check("routes", |found| caddy::check_routes(found, facts, pending)),
+            check("routes", |found| {
+                caddy::check_routes(found, facts, proxy_pending)
+            }),
         ];
         DoctorReport {
             severity: checks
@@ -530,7 +535,7 @@ fn check_packages(found: &mut Findings, facts: &Facts) {
     }
 }
 
-fn check_units(found: &mut Findings, facts: &Facts, pending: bool) {
+fn check_units(found: &mut Findings, facts: &Facts, pending: bool, proxy_pending: bool) {
     let unit = units::DNSMASQ;
     let caddy = match &facts.caddy {
         Ok(state) if !state.is_installed() => "not installed".to_owned(),
@@ -547,7 +552,7 @@ fn check_units(found: &mut Findings, facts: &Facts, pending: bool) {
             "{unit} and {} are active and enabled",
             units::CADDY
         ));
-        caddy::check_unit(found, facts, pending);
+        caddy::check_unit(found, facts, proxy_pending);
     }
     // It is not installed as a unit where somebody develops it.
     let daemon = facts.daemon.as_ref().ok().filter(|d| d.is_installed());

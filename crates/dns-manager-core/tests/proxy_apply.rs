@@ -139,6 +139,8 @@ struct FakeAdapt {
     missing: Mutex<bool>,
     /// Rejects every file, the baseline included.
     rejects: Mutex<bool>,
+    /// What an accepted file adapts to.
+    adapted: Mutex<Option<&'static str>>,
 }
 
 #[async_trait]
@@ -155,7 +157,7 @@ impl Adapt for FakeAdapt {
         if *self.rejects.lock().unwrap() {
             return Err(AdaptError::Rejected("exit status: 1".into()));
         }
-        Ok(b"{}".to_vec())
+        Ok(self.adapted.lock().unwrap().unwrap_or("{}").into())
     }
 }
 
@@ -459,6 +461,22 @@ async fn a_relative_import_is_noted_as_the_reason_for_not_checking() {
     fs::write(host.paths.host("/etc/caddy/Caddyfile"), IMPORT_LINE).unwrap();
     host.run(Some(3000)).await.unwrap();
     assert_eq!(host.proxy.caddyfile_notes(), Some(Default::default()));
+}
+
+#[tokio::test]
+async fn a_failed_check_keeps_what_was_found_about_the_users_sites() {
+    let host = Host::new();
+    *host.adapt.adapted.lock().unwrap() = Some(
+        r#"{"apps":{"http":{"servers":{"s":{"listen":[":443"],
+            "routes":[{"match":[{"host":["*.myapp.test"]}]}]}}}}}"#,
+    );
+    host.run(None).await.unwrap();
+    let replaced = |host: &Host| host.proxy.caddyfile_notes().unwrap().replaced_pages;
+    assert_eq!(replaced(&host), [name("myapp.test")].into());
+
+    *host.adapt.missing.lock().unwrap() = true;
+    host.run(None).await.unwrap_err();
+    assert_eq!(replaced(&host), [name("myapp.test")].into());
 }
 
 #[tokio::test]

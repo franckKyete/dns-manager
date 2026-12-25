@@ -17,6 +17,7 @@ use crate::paths::Paths;
 use crate::proxy::adapt::{self, CADDYFILE, IMPORT_LINE};
 use crate::proxy::render::proof_version;
 use crate::reconcile::RouteState;
+use crate::service::traits::UnitState;
 use crate::service::units;
 
 const BOOTSTRAP: &str = "run `sudo dns-manager bootstrap`";
@@ -113,15 +114,15 @@ fn severity(facts: &Facts) -> Severity {
     }
 }
 
-/// Like `pending` for the whole report, for the proxy.
-fn is_pending(facts: &Facts, pending: bool) -> bool {
+/// Whether the proxy has yet to apply something, so that differences are to be expected.
+pub(super) fn is_pending(facts: &Facts) -> bool {
     let proxy = &facts.status.subsystems.proxy;
     let behind = proxy.input_revision.is_some() && !proxy.is_current(facts.status.daemon.revision);
     let unproven = facts
         .caddy_file
         .as_ref()
         .is_ok_and(|file| file.live.unproven);
-    pending || (!proxy.failed() && (behind || unproven))
+    !proxy.failed() && (behind || unproven)
 }
 
 /// The `units` check of `caddy.service`, once a Route exists.
@@ -151,7 +152,7 @@ pub(super) fn check_unit(found: &mut Findings, facts: &Facts, pending: bool) {
         (_, "activating" | "deactivating") => {
             found.warn(format!("{unit} is {}", state.active), AGAIN);
         }
-        (_, active) if is_pending(facts, pending) => found.warn(
+        (_, active) if pending => found.warn(
             format!("{unit} is {active} while a configuration is being applied"),
             AGAIN,
         ),
@@ -171,6 +172,12 @@ pub(super) fn check_unit(found: &mut Findings, facts: &Facts, pending: bool) {
 /// As for port 53, only root sees who holds the sockets of other users. A holder that cannot be
 /// seen counts as Caddy while Caddy runs.
 pub(super) fn check_ports(found: &mut Findings, facts: &Facts, pending: bool) {
+    if !is_needed(facts) {
+        return found.pass(match &facts.web_holders {
+            Ok(holders) if holders.is_empty() => "ports 80 and 443 are free",
+            _ => "ports 80 and 443 do not matter as long as there is no Route",
+        });
+    }
     let holders = match &facts.web_holders {
         Ok(holders) => holders,
         Err(error) => return found.unknown(error),
@@ -181,14 +188,6 @@ pub(super) fn check_ports(found: &mut Findings, facts: &Facts, pending: bool) {
         runs && (processes.is_empty() || processes.iter().any(|p| p.name == "caddy"))
     };
     let foreign: Vec<_> = holders.iter().filter(|holder| !is_caddy(holder)).collect();
-    if !is_needed(facts) {
-        return found.pass(if holders.is_empty() {
-            "ports 80 and 443 are free".to_owned()
-        } else {
-            "ports 80 and 443 are in use, which does not matter as long as there is no Route"
-                .to_owned()
-        });
-    }
     if foreign.is_empty() {
         return found.pass(if holders.is_empty() {
             "ports 80 and 443 are free"
@@ -203,7 +202,7 @@ pub(super) fn check_ports(found: &mut Findings, facts: &Facts, pending: bool) {
         "Caddy needs ports 80 and 443, but there is {}",
         list(&foreign)
     );
-    if is_pending(facts, pending) {
+    if pending {
         found.warn(summary, AGAIN);
     } else {
         found.report(severity(facts), summary, hint);
@@ -245,7 +244,6 @@ pub(super) fn check_import(found: &mut Findings, facts: &Facts, pending: bool) {
         Ok(file) => &file.live,
         Err(error) => return found.unknown(error),
     };
-    let pending = is_pending(facts, pending);
     match (&proxy.artifact_hash, &live.hash) {
         // The error above says why.
         (None, _) if proxy.failed() => {}
@@ -276,10 +274,28 @@ pub(super) fn check_import(found: &mut Findings, facts: &Facts, pending: bool) {
     }
 }
 
+fn report_down(found: &mut Findings, facts: &Facts, state: &UnitState, pending: bool) {
+    let unit = units::CADDY;
+    let summary = if state.is_installed() {
+        format!("{unit} is {}, so it serves nothing", state.active)
+    } else {
+        format!("{unit} does not exist, so nothing is served")
+    };
+    let hint = if state.is_installed() {
+        format!("run `sudo systemctl enable --now {unit}`")
+    } else {
+        "run `sudo pacman -S caddy`, then `sudo dns-manager bootstrap`".to_owned()
+    };
+    if pending || state.active == "activating" {
+        found.warn(summary, AGAIN);
+    } else {
+        found.report(severity(facts), summary, hint);
+    }
+}
+
 /// Every failed Route with its reason, and whether Caddy serves the applied Caddy file.
 pub(super) fn check_routes(found: &mut Findings, facts: &Facts, pending: bool) {
     let routes = &facts.routes.routes;
-    let pending = is_pending(facts, pending);
     let proof = match &facts.caddy_file {
         Ok(file) => file.proof.as_ref(),
         Err(error) => {
@@ -289,7 +305,11 @@ pub(super) fn check_routes(found: &mut Findings, facts: &Facts, pending: bool) {
             None
         }
     };
-    if let Some(Err(error)) = proof.filter(|_| is_needed(facts)) {
+    // The proof page of a Caddy that does not run fails for that reason only.
+    let down = facts.caddy.as_ref().ok().filter(|state| !state.is_active());
+    if let Some(state) = down.filter(|_| is_needed(facts)) {
+        report_down(found, facts, state, pending);
+    } else if let Some(Err(error)) = proof.filter(|_| is_needed(facts)) {
         if pending {
             found.warn(error.to_string(), AGAIN);
         } else {

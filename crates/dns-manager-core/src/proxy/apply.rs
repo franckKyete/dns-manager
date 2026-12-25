@@ -137,12 +137,15 @@ impl Subsystem for ProxyManager {
     }
 
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
-        *self.notes() = CaddyfileNotes::default();
         // Before the check, which needs `caddy` to be there.
         if let Some(reason) = self.not_set_up().await? {
+            *self.notes() = CaddyfileNotes::default();
             return Ok(Rendered::not_set_up(reason));
         }
-        let checked = self.check.render(desired).await?;
+        // A failed check says nothing new about the user's sites, so what was found stays.
+        let checked = self.check.render(desired).await.inspect_err(|_| {
+            self.notes().unchecked = None;
+        })?;
         *self.notes() = CaddyfileNotes {
             unchecked: checked.caddyfile_error.clone(),
             replaced_pages: checked.file.replaced_pages.clone(),

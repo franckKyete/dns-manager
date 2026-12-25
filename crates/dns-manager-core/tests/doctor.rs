@@ -1170,6 +1170,30 @@ async fn a_caddy_that_serves_something_else_is_found_out() {
 }
 
 #[tokio::test]
+async fn a_stopped_caddy_is_to_be_started_not_reconfigured() {
+    let host = Host::with_routes().await;
+    host.unit(units::CADDY, "loaded", "inactive", true);
+    *host.served.lock().unwrap() = "v0".into();
+    let check = host.check("routes").await;
+    assert_check(&check, Fail, "is inactive", "enable --now caddy.service");
+    assert!(!check.hint.unwrap().contains("http_port"));
+
+    // Without a Route, `units` does not say it.
+    host.set_routes(&[]);
+    let check = host.check("routes").await;
+    assert_check(&check, Warn, "is inactive", "enable --now caddy.service");
+}
+
+#[tokio::test]
+async fn unreadable_web_sockets_do_not_concern_a_host_that_only_uses_dns() {
+    let host = Host::healthy().await;
+    fs::create_dir_all(host.path("/proc/net/tcp6")).unwrap();
+    assert_eq!(host.check("ports-80-443").await.severity, Pass);
+    host.set_routes(&[("app.a.test", None)]);
+    assert_eq!(host.check("ports-80-443").await.severity, Warn);
+}
+
+#[tokio::test]
 async fn a_missing_caddy_is_a_failure_once_a_route_exists() {
     let host = Host::with_routes().await;
     host.unit(units::CADDY, "not-found", "inactive", false);
