@@ -59,6 +59,11 @@ fn with(mut route: Route, change: impl FnOnce(&mut RouteOptions)) -> Route {
     route
 }
 
+/// With the grant of an admin for an Upstream on another machine.
+fn remote(route: Route) -> Route {
+    with(route, |options| options.allow_remote_upstream = true)
+}
+
 fn wildcard(route: Route) -> Route {
     with(route, |options| options.wildcard = true)
 }
@@ -142,10 +147,14 @@ fn golden_cases() -> Vec<(&'static str, DesiredState)> {
                 &[
                     ("myapp.test", TlsMode::Internal),
                     ("other.test", TlsMode::Internal),
+                    ("plain.test", TlsMode::HttpOnly),
+                    // A Reserved Host of `plain.test` that is a Zone, and has a site of its own.
+                    ("ca.plain.test", TlsMode::HttpOnly),
                 ],
                 vec![
                     ("myapp.test", local(3000)),
                     ("other.test", wildcard(local(3001))),
+                    ("plain.test", wildcard(local(3002))),
                 ],
             ),
         ),
@@ -173,7 +182,10 @@ fn golden_cases() -> Vec<(&'static str, DesiredState)> {
                 vec![
                     ("a.myapp.test", route(Scheme::Http, "::1", 3000)),
                     ("b.myapp.test", route(Scheme::Https, "[fd00::2]", 3000)),
-                    ("c.myapp.test", route(Scheme::Http, "my_app.lan", 80)),
+                    (
+                        "c.myapp.test",
+                        remote(route(Scheme::Http, "my_app.lan", 80)),
+                    ),
                     // A scheme against the usual one of the port, which Caddy refuses in a URL.
                     ("d.myapp.test", route(Scheme::Http, "10.0.0.2", 443)),
                     ("e.myapp.test", route(Scheme::Https, "10.0.0.2", 80)),
@@ -296,6 +308,63 @@ fn a_route_that_cannot_be_written_is_left_out_with_the_reason() {
     assert_eq!(file.artifact, render(&served).artifact);
 }
 
+/// Registration refuses these, so only an edit of the state file can bring them in.
+#[test]
+fn a_forbidden_upstream_in_the_state_is_left_out() {
+    let state = desired(
+        INTERNAL,
+        vec![
+            ("good.myapp.test", local(3000)),
+            ("far.myapp.test", route(Scheme::Http, "example.com", 3000)),
+            (
+                "any.myapp.test",
+                remote(route(Scheme::Http, "0.0.0.0", 3000)),
+            ),
+            // These would come straight back to Caddy.
+            ("loop.myapp.test", remote(local(443))),
+            ("own.myapp.test", route(Scheme::Http, "192.168.1.20", 80)),
+        ],
+    );
+    let file = render(&state);
+    for hostname in ["far", "any", "loop", "own"] {
+        let hostname = format!("{hostname}.myapp.test");
+        let code = left_out_code(&file, &hostname);
+        assert_eq!(code, Some(ErrorCode::UpstreamForbidden), "{hostname}");
+    }
+    assert_eq!(file.left_out.len(), 4);
+    let served = desired(INTERNAL, vec![("good.myapp.test", local(3000))]);
+    assert_eq!(file.artifact, render(&served).artifact);
+}
+
+#[test]
+fn a_reserved_host_in_the_state_is_left_out() {
+    let state = desired(
+        INTERNAL,
+        vec![
+            ("ca.myapp.test", local(3000)),
+            ("status.myapp.test", local(3000)),
+        ],
+    );
+    let file = render(&state);
+    for hostname in ["ca.myapp.test", "status.myapp.test"] {
+        let code = left_out_code(&file, hostname);
+        assert_eq!(code, Some(ErrorCode::NameReserved), "{hostname}");
+    }
+    assert_eq!(
+        file.artifact,
+        render(&desired(INTERNAL, Vec::new())).artifact
+    );
+}
+
+#[test]
+fn a_wildcard_route_on_a_zone_leaves_the_reserved_hosts_to_the_zone() {
+    let state = desired(INTERNAL, vec![("myapp.test", wildcard(local(3000)))]);
+    let file = render(&state);
+    let contents = file.artifact.contents();
+    let zone = "# Zone myapp.test\nca.myapp.test, status.myapp.test {\n";
+    assert!(contents.contains(zone), "{contents}");
+}
+
 #[test]
 fn the_proof_page_cannot_be_taken_over() {
     let state = desired(
@@ -415,13 +484,14 @@ fn text() -> impl Strategy<Value = String> {
 fn any_route() -> impl Strategy<Value = Route> {
     let scheme = prop_oneof![Just(Scheme::Http), Just(Scheme::Https)];
     let port = prop_oneof![Just(0u16), Just(80), Just(443), any::<u16>()];
-    let flags = any::<(bool, bool)>();
+    let flags = any::<(bool, bool, bool)>();
     (scheme, text(), port, proptest::option::of(text()), flags).prop_map(
-        |(scheme, host, port, header, (wildcard, insecure))| {
+        |(scheme, host, port, header, (wildcard, insecure, allow_remote))| {
             with(route(scheme, &host, port), |options| {
                 options.host_header = header;
                 options.wildcard = wildcard;
                 options.insecure_upstream_tls = insecure;
+                options.allow_remote_upstream = allow_remote;
             })
         },
     )

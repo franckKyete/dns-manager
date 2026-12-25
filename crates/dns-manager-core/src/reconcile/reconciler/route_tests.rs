@@ -1,6 +1,6 @@
 //! Changes of the Routes, with a fake DNS and a fake proxy and paused time.
 //!
-//! They drive the Reconciler by hand, because nothing outside it can change the Routes yet.
+//! They drive the Reconciler by hand, to control what it does and when.
 
 use std::sync::Mutex;
 
@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::diagnostics::status::{WarningId, ZoneDnsState};
+use crate::domain::upstream::{Scheme, Upstream};
 use crate::events::{Delivery, EventStream};
 use crate::reconcile::pipeline::{Artifact, LeftOut, MIN_RELOAD_INTERVAL, Rendered};
 use crate::reconcile::{RouteState, RouteStatus};
+use crate::registry::{Caller, Registration, Request, UserSites};
 use crate::service::testing::FakeUnits;
 use crate::service::units;
 
@@ -35,6 +37,7 @@ struct Fake {
     failing: Mutex<Option<&'static str>>,
     /// Routes that rendering leaves out.
     collisions: Mutex<Vec<&'static str>>,
+    user_sites: Mutex<UserSites>,
 }
 
 impl Fake {
@@ -47,6 +50,7 @@ impl Fake {
             good: Mutex::default(),
             failing: Mutex::default(),
             collisions: Mutex::default(),
+            user_sites: Mutex::default(),
         })
     }
 
@@ -81,6 +85,9 @@ impl Subsystem for Fake {
             SubsystemId::Dns => network.min_apply_interval,
             SubsystemId::Proxy => MIN_RELOAD_INTERVAL,
         }
+    }
+    fn user_sites(&self) -> UserSites {
+        self.user_sites.lock().unwrap().clone()
     }
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
         self.runs.lock().unwrap().push(self.started.elapsed());
@@ -215,6 +222,22 @@ impl Daemon {
             state.routes.insert(hostname, route);
         }
         self.reconciler.change(state).await.unwrap();
+    }
+
+    /// Sends a request as a user would, while the Reconciler runs.
+    async fn mutate(&mut self, request: Request) -> Result<Mutated> {
+        let handle = self.handle.clone();
+        let caller = Caller {
+            uid: 1000,
+            admin: false,
+        };
+        let answer = handle.mutate(caller, request);
+        tokio::join!(answer, self.run_for(1)).0
+    }
+
+    fn stored(&self) -> State {
+        let file = self._dir.path().join("state.json");
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
     }
 
     fn status(&self) -> Arc<StatusSnapshot> {
@@ -415,4 +438,128 @@ async fn both_subsystems_that_fail_share_one_warning() {
         message.contains("dns: ") && message.contains("; proxy: "),
         "{message}"
     );
+}
+
+fn register(hostname: &str, port: u16) -> Request {
+    let upstream = Upstream {
+        scheme: Scheme::Http,
+        host: "localhost".into(),
+        port,
+        extra: serde_json::Map::new(),
+    };
+    Request::Register(Registration::new(hostname, upstream))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mutation_is_answered_once_it_is_saved_and_then_applied() {
+    let mut daemon = Daemon::start().await;
+    let before = daemon.status().daemon.revision;
+
+    let answer = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    assert!(answer.changed);
+    assert_eq!(answer.revision, before + 1);
+    assert_eq!(answer.hostname.as_str(), "api.a.test");
+    let route = answer.route.unwrap();
+    assert_eq!(route.revision, answer.revision);
+    assert_eq!(daemon.stored().routes[&answer.hostname], route);
+    assert_eq!(daemon.route("api.a.test").revision, answer.revision);
+
+    daemon.run_for(2000).await;
+    assert!(daemon.route("api.a.test").applied);
+
+    let answer = daemon
+        .mutate(Request::Unregister("api.a.test".into()))
+        .await
+        .unwrap();
+    assert!(answer.changed);
+    assert_eq!(answer.route, None);
+    daemon.run_for(2000).await;
+    let routes = daemon.handle.routes().borrow().clone();
+    assert!(routes.routes.is_empty());
+    assert!(routes.last_run.as_ref().unwrap().revision >= answer.revision);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_same_request_again_is_not_saved_and_gets_no_revision() {
+    let mut daemon = Daemon::start().await;
+    let first = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    daemon.run_for(2000).await;
+    let (stored, runs) = (daemon.stored(), daemon.proxy.runs());
+
+    let again = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    assert!(!again.changed);
+    assert_eq!(again.revision, first.revision);
+    assert_eq!(again.route, first.route);
+    let unknown = Request::Unregister("unknown.a.test".into());
+    assert!(!daemon.mutate(unknown).await.unwrap().changed);
+    daemon.run_for(2000).await;
+    assert_eq!(daemon.stored(), stored);
+    assert_eq!(daemon.proxy.runs(), runs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_that_cannot_be_saved_is_not_adopted() {
+    let mut daemon = Daemon::start().await;
+    let (stored, runs) = (daemon.stored(), daemon.proxy.runs());
+    daemon.reconciler.store = Arc::new(|_| {
+        Err(StateError::Io {
+            action: "write",
+            path: "/s".into(),
+            source: std::io::Error::other("no space"),
+        })
+    });
+
+    let error = daemon
+        .mutate(register("api.a.test", 3000))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(error.message.contains("no space"), "{error}");
+    daemon.run_for(2000).await;
+    assert!(daemon.reconciler.state.routes.is_empty());
+    assert!(daemon.handle.routes().borrow().routes.is_empty());
+    assert_eq!(daemon.stored().routes, stored.routes);
+    assert_eq!(daemon.proxy.runs(), runs);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_a_subsystem_sees_in_the_users_configuration_is_refused() {
+    let mut daemon = Daemon::start().await;
+    *daemon.proxy.user_sites.lock().unwrap() = [("api.a.test", 443)].into_iter().collect();
+    let error = daemon
+        .mutate(register("api.a.test", 3000))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::SiteConflict);
+    assert!(daemon.stored().routes.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_request_is_acknowledged_only_once_the_state_is_saved() {
+    let mut daemon = Daemon::start().await;
+    let first = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    daemon.run_for(2000).await;
+    // As after a save that failed.
+    daemon.reconciler.unsaved = true;
+    let working = daemon.reconciler.store.clone();
+    daemon.reconciler.store = Arc::new(|_| {
+        Err(StateError::Io {
+            action: "write",
+            path: "/s".into(),
+            source: std::io::Error::other("no space"),
+        })
+    });
+    let error = daemon
+        .mutate(register("api.a.test", 3000))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+
+    daemon.reconciler.store = working;
+    let again = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    assert!(!again.changed);
+    assert!(again.revision > first.revision);
+    assert_eq!(again.route, first.route);
+    assert_eq!(daemon.stored().revision, again.revision);
+    assert!(!daemon.reconciler.unsaved);
 }

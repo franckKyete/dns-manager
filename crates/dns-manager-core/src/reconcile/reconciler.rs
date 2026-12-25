@@ -32,6 +32,10 @@ use crate::service::traits::UnitController;
 use crate::state::{Loaded, Origin, State, StateError, StateStore};
 use crate::time::Timestamp;
 
+mod mutate;
+
+pub use mutate::Mutated;
+
 const INPUTS: usize = 64;
 /// Long enough for a restart with its verification. The unit is stopped by force after 30 s.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
@@ -111,6 +115,7 @@ enum Input {
         candidate: Box<Result<Config>>,
         reply: oneshot::Sender<Result<u64>>,
     },
+    Mutate(Box<mutate::Mutation>),
     Network(Result<NetworkSnapshot>),
     Finished(Finished),
 }
@@ -283,6 +288,7 @@ impl Reconciler {
                 // The caller may have gone away.
                 let _ = reply.send(result);
             }
+            Input::Mutate(mutation) => self.answer(*mutation).await,
             Input::Network(result) => self.network_read(result).await,
             Input::Finished(finished) => self.run_finished(finished),
         }

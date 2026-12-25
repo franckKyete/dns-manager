@@ -3,7 +3,15 @@
 http://dns-manager.invalid {
 	@remote not remote_ip 127.0.0.0/8 ::1
 	abort @remote
-	respond "15fe9e959326edca22585d0517f8f341ac6e1bb2f2e51d75ba7494647222bc60"
+	respond "581179a6c9587366891b9beb5de69baf633317494b79a7a47e1b446ad4c49a2f"
+}
+
+# Zone ca.plain.test
+http://ca.plain.test, http://*.ca.plain.test {
+	@public not remote_ip private_ranges
+	abort @public
+	header Content-Type "text/html; charset=utf-8"
+	respond "<!doctype html><title>No such route</title><h1>No such route</h1><p>dns-manager has no route for this name.</p>" 404
 }
 
 # Route myapp.test
@@ -43,4 +51,35 @@ other.test, *.other.test {
 		header Content-Type "text/html; charset=utf-8"
 		respond "<!doctype html><title>other.test does not answer</title><h1>other.test does not answer</h1><p>dns-manager could not reach http://localhost:3001. Is the app running?</p>"
 	}
+}
+
+# Zone other.test
+ca.other.test, status.other.test {
+	tls internal
+	@public not remote_ip private_ranges
+	abort @public
+	header Content-Type "text/html; charset=utf-8"
+	respond "<!doctype html><title>No such route</title><h1>No such route</h1><p>dns-manager has no route for this name.</p>" 404
+}
+
+# Route plain.test
+http://plain.test, http://*.plain.test {
+	@public not remote_ip private_ranges
+	abort @public
+	reverse_proxy http://localhost:3002 {
+		header_up Host {host}
+		stream_close_delay 1h
+	}
+	handle_errors 502 503 504 {
+		header Content-Type "text/html; charset=utf-8"
+		respond "<!doctype html><title>plain.test does not answer</title><h1>plain.test does not answer</h1><p>dns-manager could not reach http://localhost:3002. Is the app running?</p>"
+	}
+}
+
+# Zone plain.test
+http://status.plain.test {
+	@public not remote_ip private_ranges
+	abort @public
+	header Content-Type "text/html; charset=utf-8"
+	respond "<!doctype html><title>No such route</title><h1>No such route</h1><p>dns-manager has no route for this name.</p>" 404
 }

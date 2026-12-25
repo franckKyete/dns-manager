@@ -139,6 +139,15 @@ impl HostHeader {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The header without its port.
+    pub fn host(&self) -> &str {
+        // The colons of an IPv6 address are inside its brackets.
+        match self.0.rsplit_once(':') {
+            Some((host, port)) if !port.contains(']') => host,
+            _ => &self.0,
+        }
+    }
 }
 
 /// Why a text is not a valid [`HostHeader`].

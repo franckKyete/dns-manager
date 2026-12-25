@@ -1,0 +1,545 @@
+//! The rules of `register` and `unregister`, on a state in memory.
+
+use serde_json::Map;
+
+use super::*;
+use crate::domain::route::Route;
+use crate::domain::upstream::Scheme;
+use crate::error::ErrorCode;
+
+const ALICE: Caller = Caller {
+    uid: 1000,
+    admin: false,
+};
+const BOB: Caller = Caller {
+    uid: 1001,
+    admin: false,
+};
+const ROOT: Caller = Caller {
+    uid: 0,
+    admin: true,
+};
+/// Alice with the admin role.
+const ADMIN_ALICE: Caller = Caller {
+    uid: 1000,
+    admin: true,
+};
+
+struct Registry {
+    config: Config,
+    state: State,
+    user_sites: UserSites,
+}
+
+fn upstream(host: &str, port: u16) -> Upstream {
+    Upstream {
+        scheme: Scheme::Http,
+        host: host.into(),
+        port,
+        extra: Map::new(),
+    }
+}
+
+fn registration(hostname: &str) -> Registration {
+    Registration::new(hostname, upstream("localhost", 3000))
+}
+
+fn remote(hostname: &str) -> Registration {
+    Registration::new(hostname, upstream("example.com", 3000))
+}
+
+impl Registry {
+    fn new() -> Self {
+        let config = "[[zones]]\nname = \"a.test\"\n\
+                      [[zones]]\nname = \"plain.test\"\ntls = \"http-only\"\n";
+        let mut state = State::new("host");
+        state.node.advertised_address = Some("192.168.1.20".parse().unwrap());
+        Self {
+            config: crate::config::parse(config).unwrap(),
+            state,
+            user_sites: UserSites::default(),
+        }
+    }
+
+    /// Adopts the new state, as the Reconciler does, and tells whether there was one.
+    fn apply(&mut self, caller: Caller, request: &Request) -> Result<bool> {
+        let context = Context {
+            config: &self.config,
+            caller,
+            user_sites: &self.user_sites,
+            revision: self.state.revision + 1,
+            now: Timestamp::now(),
+        };
+        let outcome = apply(&self.state, &context, request)?;
+        let changed = outcome.state.is_some();
+        if let Some(state) = outcome.state {
+            self.state = state;
+            self.state.revision = context.revision;
+        }
+        Ok(changed)
+    }
+
+    fn register(&mut self, caller: Caller, registration: &Registration) -> Result<bool> {
+        self.apply(caller, &Request::Register(registration.clone()))
+    }
+
+    fn unregister(&mut self, caller: Caller, hostname: &str) -> Result<bool> {
+        self.apply(caller, &Request::Unregister(hostname.into()))
+    }
+
+    fn refused(&mut self, caller: Caller, registration: &Registration) -> ErrorCode {
+        let before = self.state.clone();
+        let error = self.register(caller, registration).unwrap_err();
+        assert_eq!(self.state, before);
+        error.code
+    }
+
+    fn route(&self, hostname: &str) -> &Route {
+        &self.state.routes[&hostname.parse::<Hostname>().unwrap()]
+    }
+}
+
+#[test]
+fn a_new_route_has_what_was_asked_for() {
+    let mut registry = Registry::new();
+    let request = Registration {
+        wildcard: true,
+        insecure_upstream_tls: true,
+        host_header: Some("app.internal".into()),
+        ..registration("API.a.test")
+    };
+    assert_eq!(registry.register(ALICE, &request), Ok(true));
+    let route = registry.route("api.a.test");
+    assert_eq!(route.owner_node, registry.state.node.id);
+    assert_eq!(
+        (route.owner.uid, route.owner.label.as_str()),
+        (1000, "default")
+    );
+    assert_eq!(route.upstream, upstream("localhost", 3000));
+    assert!(route.options.wildcard && route.options.insecure_upstream_tls);
+    assert!(!route.options.allow_remote_upstream);
+    assert_eq!(route.options.host_header.as_deref(), Some("app.internal"));
+    assert_eq!(route.revision, 1);
+    assert_eq!(route.created_at, route.updated_at);
+    assert!(!route.pinned && route.bindings.is_empty());
+}
+
+#[test]
+fn a_hostname_has_to_be_valid_and_in_a_managed_zone() {
+    let mut registry = Registry::new();
+    for (hostname, code) in [
+        ("a_b.a.test", ErrorCode::InvalidHostname),
+        ("*.a.test", ErrorCode::InvalidHostname),
+        ("api.b.test", ErrorCode::ZoneNotManaged),
+        ("xa.test", ErrorCode::ZoneNotManaged),
+    ] {
+        assert_eq!(
+            registry.refused(ALICE, &registration(hostname)),
+            code,
+            "{hostname}"
+        );
+    }
+    for hostname in ["a.test", "x.y.a.test", "web.plain.test"] {
+        assert_eq!(
+            registry.register(ALICE, &registration(hostname)),
+            Ok(true),
+            "{hostname}"
+        );
+    }
+    // A Zone that was added at runtime.
+    let zone = serde_json::from_str(r#"{"tls":"internal","settings":{}}"#).unwrap();
+    registry.state.zones.insert("b.test".parse().unwrap(), zone);
+    assert_eq!(
+        registry.register(ALICE, &registration("api.b.test")),
+        Ok(true)
+    );
+}
+
+#[test]
+fn bindings_and_pinning_are_unsupported() {
+    let mut registry = Registry::new();
+    for request in [
+        Registration {
+            bindings: true,
+            ..registration("api.a.test")
+        },
+        Registration {
+            pinned: true,
+            ..registration("api.a.test")
+        },
+    ] {
+        assert_eq!(registry.refused(ALICE, &request), ErrorCode::Unsupported);
+    }
+}
+
+#[test]
+fn reserved_hosts_cannot_be_registered_even_by_an_admin() {
+    let mut registry = Registry::new();
+    for hostname in ["ca.a.test", "Status.a.test", "ca.plain.test"] {
+        let request = Registration {
+            override_owner: true,
+            ..registration(hostname)
+        };
+        assert_eq!(
+            registry.refused(ROOT, &request),
+            ErrorCode::NameReserved,
+            "{hostname}"
+        );
+    }
+    assert_eq!(
+        registry.register(ALICE, &registration("x.ca.a.test")),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_name_that_the_user_serves_cannot_be_registered() {
+    let mut registry = Registry::new();
+    registry.user_sites = [
+        ("api.a.test", 443),
+        ("*.web.a.test", 443),
+        ("http.a.test", 80),
+        ("api.plain.test", 80),
+        ("tls.plain.test", 443),
+    ]
+    .into_iter()
+    .collect();
+    for hostname in ["api.a.test", "api.plain.test"] {
+        let code = registry.refused(ROOT, &registration(hostname));
+        assert_eq!(code, ErrorCode::SiteConflict, "{hostname}");
+    }
+    // Another port is another site, and the wildcard only matters to a wildcard Route.
+    for hostname in ["web.a.test", "http.a.test", "tls.plain.test"] {
+        assert_eq!(
+            registry.register(ALICE, &registration(hostname)),
+            Ok(true),
+            "{hostname}"
+        );
+    }
+    let wildcard = Registration {
+        wildcard: true,
+        ..registration("web.a.test")
+    };
+    assert_eq!(registry.refused(ALICE, &wildcard), ErrorCode::SiteConflict);
+}
+
+#[test]
+fn another_owner_needs_an_override_and_another_user_an_admin() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+
+    let other_label = Registration {
+        label: Some("branch".into()),
+        ..registration("api.a.test")
+    };
+    let take = |request: &Registration| Registration {
+        override_owner: true,
+        ..request.clone()
+    };
+    assert_eq!(registry.refused(ALICE, &other_label), ErrorCode::NameTaken);
+    assert_eq!(
+        registry.refused(BOB, &registration("api.a.test")),
+        ErrorCode::NameTaken
+    );
+    assert_eq!(
+        registry.refused(BOB, &take(&registration("api.a.test"))),
+        ErrorCode::Forbidden
+    );
+    // Without the override, not even an admin takes it.
+    assert_eq!(
+        registry.refused(ROOT, &registration("api.a.test")),
+        ErrorCode::NameTaken
+    );
+
+    assert_eq!(registry.register(ALICE, &take(&other_label)), Ok(true));
+    assert_eq!(registry.route("api.a.test").owner.label, "branch");
+    assert_eq!(
+        registry.register(ROOT, &take(&registration("api.a.test"))),
+        Ok(true)
+    );
+    assert_eq!(registry.route("api.a.test").owner.uid, 0);
+}
+
+#[test]
+fn a_route_of_another_node_belongs_to_another_owner() {
+    let mut registry = Registry::new();
+    let request = registration("api.a.test");
+    registry.register(ALICE, &request).unwrap();
+    registry
+        .state
+        .routes
+        .values_mut()
+        .next()
+        .unwrap()
+        .owner_node = crate::ids::NodeId::generate();
+    assert_eq!(registry.refused(ALICE, &request), ErrorCode::NameTaken);
+}
+
+#[test]
+fn an_override_gives_a_new_id_and_inherits_nothing() {
+    let mut registry = Registry::new();
+    let request = Registration {
+        allow_remote_upstream: true,
+        ..remote("api.a.test")
+    };
+    registry.register(ADMIN_ALICE, &request).unwrap();
+    let route = registry.state.routes.values_mut().next().unwrap();
+    route.pinned = true;
+    route.extra.insert("note".into(), 1.into());
+    route.created_at = serde_json::from_str("\"2020-01-01T00:00:00Z\"").unwrap();
+    let old = route.clone();
+
+    // Another user, and the same remote Upstream: the grant is not inherited.
+    let taken = Registration {
+        override_owner: true,
+        ..remote("api.a.test")
+    };
+    assert_eq!(
+        registry.refused(Caller { admin: true, ..BOB }, &taken),
+        ErrorCode::UpstreamForbidden
+    );
+    let taken = Registration {
+        override_owner: true,
+        ..registration("api.a.test")
+    };
+    assert_eq!(
+        registry.register(Caller { admin: true, ..BOB }, &taken),
+        Ok(true)
+    );
+    let new = registry.route("api.a.test");
+    assert_ne!(new.id, old.id);
+    assert!(new.created_at > old.created_at);
+    assert!(!new.pinned && !new.options.allow_remote_upstream);
+    assert!(new.extra.is_empty());
+}
+
+#[test]
+fn an_override_of_the_own_route_only_updates_it() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+    let id = registry.route("api.a.test").id;
+    let again = Registration {
+        override_owner: true,
+        ..registration("api.a.test")
+    };
+    assert_eq!(registry.register(ALICE, &again), Ok(false));
+    assert_eq!(registry.route("api.a.test").id, id);
+}
+
+#[test]
+fn the_same_request_again_changes_nothing() {
+    let mut registry = Registry::new();
+    let request = Registration {
+        label: Some("main".into()),
+        host_header: Some("app".into()),
+        ..registration("api.a.test")
+    };
+    registry.register(ALICE, &request).unwrap();
+    let route = registry.route("api.a.test").clone();
+    assert_eq!(registry.register(ALICE, &request), Ok(false));
+    assert_eq!(registry.route("api.a.test"), &route);
+}
+
+#[test]
+fn the_same_owner_updates_its_route() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+    let first = registry.route("api.a.test").clone();
+    let changes = [
+        Registration::new("api.a.test", upstream("localhost", 3001)),
+        Registration::new("api.a.test", upstream("127.0.0.1", 3001)),
+        Registration {
+            wildcard: true,
+            ..Registration::new("api.a.test", upstream("127.0.0.1", 3001))
+        },
+    ];
+    for (revision, request) in (2..).zip(changes) {
+        assert_eq!(registry.register(ALICE, &request), Ok(true), "{revision}");
+        let route = registry.route("api.a.test");
+        assert_eq!((route.id, route.created_at), (first.id, first.created_at));
+        assert_eq!(route.revision, revision);
+        assert_eq!(route.upstream, request.upstream);
+        assert_eq!(route.options.wildcard, request.wildcard);
+    }
+}
+
+#[test]
+fn an_update_keeps_what_a_later_version_stored() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+    let route = registry.state.routes.values_mut().next().unwrap();
+    route.upstream.extra.insert("note".into(), 1.into());
+    let elsewhere = Registration::new("api.a.test", upstream("localhost", 3001));
+    assert_eq!(registry.register(ALICE, &elsewhere), Ok(true));
+    let upstream = &registry.route("api.a.test").upstream;
+    assert_eq!(upstream.port, 3001);
+    assert_eq!(upstream.extra["note"], 1);
+}
+
+#[test]
+fn only_an_admin_grants_a_remote_upstream() {
+    let mut registry = Registry::new();
+    assert_eq!(
+        registry.refused(ALICE, &remote("api.a.test")),
+        ErrorCode::UpstreamForbidden
+    );
+    for request in [
+        Registration {
+            allow_remote_upstream: true,
+            ..remote("api.a.test")
+        },
+        Registration {
+            allow_remote_upstream: true,
+            ..registration("api.a.test")
+        },
+    ] {
+        assert_eq!(registry.refused(ALICE, &request), ErrorCode::Forbidden);
+    }
+    // An admin without the flag does not grant it either.
+    assert_eq!(
+        registry.refused(ADMIN_ALICE, &remote("api.a.test")),
+        ErrorCode::UpstreamForbidden
+    );
+}
+
+#[test]
+fn a_grant_stays_with_the_upstream_it_was_given_for() {
+    let mut registry = Registry::new();
+    let granted = Registration {
+        allow_remote_upstream: true,
+        ..remote("api.a.test")
+    };
+    registry.register(ADMIN_ALICE, &granted).unwrap();
+
+    // The owner changes something else, and keeps the grant.
+    let wildcard = Registration {
+        wildcard: true,
+        ..remote("api.a.test")
+    };
+    assert_eq!(registry.register(ALICE, &wildcard), Ok(true));
+    assert!(registry.route("api.a.test").options.allow_remote_upstream);
+
+    // Another remote Upstream is not what was granted.
+    let elsewhere = Registration::new("api.a.test", upstream("example.com", 3001));
+    assert_eq!(
+        registry.refused(ALICE, &elsewhere),
+        ErrorCode::UpstreamForbidden
+    );
+
+    // A normal user who changes the Upstream clears the grant.
+    assert_eq!(
+        registry.register(ALICE, &registration("api.a.test")),
+        Ok(true)
+    );
+    assert!(!registry.route("api.a.test").options.allow_remote_upstream);
+    assert_eq!(
+        registry.refused(ALICE, &remote("api.a.test")),
+        ErrorCode::UpstreamForbidden
+    );
+}
+
+#[test]
+fn a_label_is_short_and_printable() {
+    let mut registry = Registry::new();
+    for label in [String::new(), "a\nb".into(), "x".repeat(65)] {
+        let request = Registration {
+            label: Some(label),
+            ..registration("api.a.test")
+        };
+        assert_eq!(registry.refused(ALICE, &request), ErrorCode::InvalidRequest);
+    }
+}
+
+#[test]
+fn the_first_failing_check_gives_the_error() {
+    let mut registry = Registry::new();
+    registry.user_sites = [("ca.a.test", 443), ("used.a.test", 443)]
+        .into_iter()
+        .collect();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+    // Every request is wrong in every later way, too.
+    let faulty = |hostname: &str| Registration {
+        bindings: true,
+        ..remote(hostname)
+    };
+    let code = |registry: &mut Registry, request| registry.refused(BOB, &request);
+    assert_eq!(
+        code(&mut registry, faulty("a_b")),
+        ErrorCode::InvalidHostname
+    );
+    assert_eq!(
+        code(&mut registry, faulty("ca.b.test")),
+        ErrorCode::ZoneNotManaged
+    );
+    assert_eq!(
+        code(&mut registry, faulty("ca.a.test")),
+        ErrorCode::Unsupported
+    );
+    assert_eq!(
+        code(&mut registry, remote("ca.a.test")),
+        ErrorCode::NameReserved
+    );
+    assert_eq!(
+        code(&mut registry, remote("used.a.test")),
+        ErrorCode::SiteConflict
+    );
+    assert_eq!(
+        code(&mut registry, remote("api.a.test")),
+        ErrorCode::NameTaken
+    );
+    assert_eq!(
+        code(&mut registry, remote("new.a.test")),
+        ErrorCode::UpstreamForbidden
+    );
+}
+
+#[test]
+fn unregister_checks_the_uid_alone() {
+    let mut registry = Registry::new();
+    let request = Registration {
+        label: Some("branch".into()),
+        ..registration("api.a.test")
+    };
+    registry.register(ALICE, &request).unwrap();
+    assert_eq!(
+        registry.unregister(BOB, "api.a.test").unwrap_err().code,
+        ErrorCode::Forbidden
+    );
+    assert_eq!(registry.unregister(ALICE, "API.a.test"), Ok(true));
+    assert!(registry.state.routes.is_empty());
+
+    registry.register(ALICE, &request).unwrap();
+    assert_eq!(registry.unregister(ROOT, "api.a.test"), Ok(true));
+}
+
+#[test]
+fn unregistering_an_unknown_name_succeeds_without_a_change() {
+    let mut registry = Registry::new();
+    for hostname in ["api.a.test", "api.elsewhere.test"] {
+        assert_eq!(registry.unregister(BOB, hostname), Ok(false), "{hostname}");
+    }
+    assert_eq!(
+        registry.unregister(BOB, "a b").unwrap_err().code,
+        ErrorCode::InvalidHostname
+    );
+}
+
+#[test]
+fn a_route_of_a_removed_zone_can_still_be_unregistered() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+    registry.config.zones.clear();
+    assert_eq!(registry.unregister(ALICE, "api.a.test"), Ok(true));
+}
