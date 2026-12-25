@@ -161,7 +161,8 @@ pub enum Rollback {
     Done,
     /// The service may be down, or may use another artifact than the live one. The next run applies
     /// again, whatever the desired state is then.
-    Failed(DaemonError),
+    /// Boxed to keep the error small.
+    Failed(Box<DaemonError>),
 }
 
 /// Brings `subsystem` to the desired state, or back to its last known good one.
@@ -212,7 +213,7 @@ pub async fn run(
             let failed = applied_it.then_some(&artifact);
             let rollback = match roll_back(subsystem, failed, in_doubt).await {
                 Ok(()) => Rollback::Done,
-                Err(error) => Rollback::Failed(error),
+                Err(error) => Rollback::Failed(Box::new(error)),
             };
             Err(Failure {
                 error,
@@ -428,7 +429,7 @@ mod tests {
             let (result, _) = Fake::new(&[first, failing]).run().await;
             let failure = result.unwrap_err();
             assert_eq!(failure.error, error(first));
-            assert_eq!(failure.rollback, Rollback::Failed(error(failing)));
+            assert_eq!(failure.rollback, Rollback::Failed(Box::new(error(failing))));
         }
     }
 
@@ -451,7 +452,7 @@ mod tests {
         fake.proven = false;
         let (result, steps) = fake.run().await;
         let rollback = result.unwrap_err().rollback;
-        assert_eq!(rollback, Rollback::Failed(error("check_live")));
+        assert_eq!(rollback, Rollback::Failed(Box::new(error("check_live"))));
         assert!(steps.ends_with("restore, check_live"), "{steps}");
     }
 

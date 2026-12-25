@@ -1,9 +1,9 @@
 //! Which Upstreams a Route may have (ADR-0012). The rules hold at registration, and again when
 //! the Route is rendered, because the state file could have been edited by hand.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 
-use crate::domain::upstream::Upstream;
+use crate::domain::upstream::{HostHeader, Upstream, UpstreamHost};
 use crate::error::{DaemonError, ErrorCode, Result};
 
 /// The ports on which Caddy itself answers.
@@ -21,25 +21,38 @@ enum Reach {
     NoHost,
 }
 
-/// Fails unless a Route may send to `upstream`.
+/// Fails unless a Route may send to `upstream` with `host_header`.
 ///
-/// `allow_remote` is the grant of an admin that the Route holds, and `advertised_address` the one
-/// of this host.
+/// Texts that are no host or header at all are `invalid-request`, everything that only is not
+/// allowed is `upstream-forbidden`. `allow_remote` is the grant of an admin that the Route holds,
+/// and `advertised_address` the one of this host.
 pub fn check(
     upstream: &Upstream,
     host_header: Option<&str>,
     allow_remote: bool,
     advertised_address: Option<IpAddr>,
 ) -> Result<()> {
-    let address = address_of(&upstream.host);
-    let reach = reach(&upstream.host, address);
+    let host: UpstreamHost = upstream
+        .host
+        .parse()
+        .map_err(|reason| invalid(format!("the Upstream host {reason}")))?;
+    if let Some(header) = host_header {
+        header
+            .parse::<HostHeader>()
+            .map_err(|reason| invalid(format!("the Host header {reason}")))?;
+    }
+    if upstream.port == 0 {
+        return Err(invalid("the Upstream port must not be 0"));
+    }
+
+    let reach = reach(&host);
     if reach == Reach::NoHost {
         return Err(forbidden(
             "the unspecified and multicast addresses are no Upstream",
         ));
     }
-    let this_host = reach == Reach::Loopback
-        || address.is_some() && address == advertised_address.map(|own| own.to_canonical());
+    let own = advertised_address.map(|own| own.to_canonical());
+    let this_host = reach == Reach::Loopback || host.address().is_some_and(|a| Some(a) == own);
     if this_host && CADDY_PORTS.contains(&upstream.port) && host_header.is_none() {
         let message = format!(
             "port {} on this host is Caddy itself, so the request would come straight back",
@@ -52,37 +65,25 @@ pub fn check(
         return Err(
             forbidden("only loopback and private addresses are allowed as Upstream").with_hint(
                 "an administrator can register the Route with `--allow-remote`, for example \
-                     with sudo",
+                 with sudo",
             ),
         );
     }
     Ok(())
 }
 
+fn invalid(message: impl Into<String>) -> DaemonError {
+    DaemonError::new(ErrorCode::InvalidRequest, message)
+}
+
 fn forbidden(message: impl Into<String>) -> DaemonError {
     DaemonError::new(ErrorCode::UpstreamForbidden, message)
 }
 
-/// The address that `host` spells, if it spells one. An IPv4-mapped IPv6 address counts as the
-/// IPv4 one it reaches, and brackets are those of a URL.
-fn address_of(host: &str) -> Option<IpAddr> {
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .filter(|host| host.parse::<Ipv6Addr>().is_ok())
-        .unwrap_or(host);
-    bare.parse::<IpAddr>()
-        .ok()
-        .map(|address| address.to_canonical())
-}
-
-fn reach(host: &str, address: Option<IpAddr>) -> Reach {
-    let Some(address) = address else {
-        return if host.eq_ignore_ascii_case("localhost") {
-            Reach::Loopback
-        } else {
-            Reach::Remote
-        };
+fn reach(host: &UpstreamHost) -> Reach {
+    // `address` gives an IPv4-mapped IPv6 address as the IPv4 one it reaches.
+    let Some(address) = host.address() else {
+        return Reach::Remote;
     };
     if address.is_unspecified() || address.is_multicast() {
         return Reach::NoHost;
@@ -185,6 +186,26 @@ mod tests {
                 assert_eq!(checked(host, 3000, None, false), normal, "{host}");
                 assert_eq!(checked(host, 3000, None, true), granted, "{host}");
             }
+        }
+    }
+
+    #[test]
+    fn texts_that_are_no_host_or_port_are_invalid() {
+        for (host, port, host_header) in [
+            ("", 3000, None),
+            ("127.1", 3000, None),
+            ("a b", 3000, None),
+            ("localhost", 0, None),
+            ("localhost", 3000, Some("a\nb")),
+        ] {
+            let upstream = Upstream {
+                scheme: Scheme::Http,
+                host: host.into(),
+                port,
+                extra: Map::new(),
+            };
+            let error = check(&upstream, host_header, true, None).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{host:?}:{port}");
         }
     }
 

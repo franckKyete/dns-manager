@@ -95,7 +95,7 @@ impl Registry {
     }
 
     fn route(&self, hostname: &str) -> &Route {
-        &self.state.routes[hostname]
+        &self.state.routes[&hostname.parse::<Hostname>().unwrap()]
     }
 }
 
