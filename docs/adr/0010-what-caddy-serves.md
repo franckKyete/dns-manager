@@ -7,7 +7,7 @@ ADR-0007 fixes how Caddy configuration is applied, but not its content. The spec
 ## Decision
 
 1. **TLS.** `internal` renders `tls internal`, and HTTP redirects to HTTPS. `http-only` renders plain HTTP sites. `custom` waits for Milestone 5, as does installing trust, so browsers warn about `internal` Zones until then.
-2. **Certificates.** Names one level below the Zone share the Zone's wildcard certificate, so a new Route there does not wait for one of its own. Certificates are never issued on demand.
+2. **Certificates.** Names one level below the Zone share the Zone's wildcard certificate, so a new Route there does not wait for one of its own. If a wildcard site of the user takes that place, the certificate would be theirs, often of a public authority that gives none for a `.test` name, so each name below it gets its own (`tls force_automate`). Certificates are never issued on demand.
 3. **Wildcard Routes.** They cover the hostname and exactly one level below it. For deeper names, register another wildcard Route. The most specific Route wins.
 4. **Names without a Route.** The Zone's own name can be registered like any other. Until then it answers with the "no such route" page and status 404, as do unknown names one level below the Zone and Reserved Hosts that have no content yet. The page lists nothing. Deeper unknown names get a connection error over HTTPS.
 5. **Upstream does not answer.** Caddy answers with its own status 502, 503, or 504 and a small page that names the hostname and the Upstream. Error responses of the Upstream itself pass through unchanged.

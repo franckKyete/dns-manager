@@ -1,4 +1,4 @@
-//! The real `dns-manager` and a real dnsmasq, on a small LAN made of network namespaces.
+//! The real `dns-manager`, a real dnsmasq, and a real Caddy, on a small LAN made of network namespaces.
 //!
 //! See `README.md` in this directory for how to run it and for what it does not cover.
 
@@ -9,6 +9,7 @@
 
 mod apply;
 mod bootstrap;
+mod caddy;
 mod control;
 mod doctor;
 mod host;
@@ -17,3 +18,5 @@ mod sandbox;
 mod state;
 mod systemd;
 mod teardown;
+mod upgrade;
+mod web;

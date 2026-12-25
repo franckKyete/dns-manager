@@ -145,6 +145,7 @@ myapp.test, *.myapp.test {
 ```
 
 - **Wildcard Route:** `name, *.name` as the site address.
+- **Under a wildcard site of the user:** a site with an address that the user's `*.<parent>` covers adds `tls force_automate`. Caddy otherwise gets no certificate for that name and relies on the user's, and with a public authority the name did not load at all although `register` reported success (found by the integration suite).
 - **`http-only` Zone:** every address gets `http://`, and there is no `tls` line.
 - **HTTPS Upstream:** `https://` in `reverse_proxy`, plus `transport http { tls_insecure_skip_verify }` for `insecure_upstream_tls`.
 - **`host_header`:** replaces `{host}`.

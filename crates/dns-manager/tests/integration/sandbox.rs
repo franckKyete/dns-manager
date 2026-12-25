@@ -13,18 +13,22 @@ use std::process::Command;
 use rustix::fs::Mode;
 use rustix::process::{geteuid, umask};
 
-use crate::host::Host;
+use crate::host::{Files, Host, files_below};
 
 /// Holds the namespaces of the test that started this one.
 const OUTSIDE: &str = "DNS_MANAGER_INTEGRATION_OUTSIDE";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// Programs, and the Arch package of each.
-const PROGRAMS: [(&str, &str); 9] = [
+const PROGRAMS: [(&str, &str); 12] = [
+    ("caddy", "caddy"),
+    ("curl", "curl"),
     ("dnsmasq", "dnsmasq"),
     ("dbus-daemon", "dbus"),
     ("getent", "glibc"),
     ("ip", "iproute2"),
     ("mount", "util-linux"),
+    // For a WebSocket over TLS.
+    ("openssl", "openssl"),
     // `doctor` warns without polkit.
     ("pkaction", "polkit"),
     ("setpriv", "util-linux"),
@@ -43,6 +47,7 @@ pub fn isolated<F: FnOnce(&mut Host)>(scenario: F) {
     }
 
     require_prerequisites();
+    let trust = trust_stores();
     // Named after the test function that contains it.
     let closure = type_name::<F>();
     let test = closure.trim_end_matches("::{{closure}}");
@@ -64,11 +69,28 @@ pub fn isolated<F: FnOnce(&mut Host)>(scenario: F) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     print!("{stdout}{stderr}");
     assert!(
+        trust_stores() == trust,
+        "[{test}] the trust store of this machine changed while it ran"
+    );
+    assert!(
         // Also catches a name that matches no test.
         output.status.success() && stdout.contains("test result: ok. 1 passed"),
         "[{test}] failed in its sandbox ({}), see the output above",
         output.status
     );
+}
+
+/// Every file of the machine's trust stores, as this process outside the sandbox sees them.
+fn trust_stores() -> Files {
+    [
+        "/etc/ssl",
+        "/etc/ca-certificates",
+        "/usr/share/ca-certificates",
+        "/usr/local/share/ca-certificates",
+    ]
+    .iter()
+    .flat_map(|dir| files_below(dir))
+    .collect()
 }
 
 fn namespaces() -> [String; 3] {

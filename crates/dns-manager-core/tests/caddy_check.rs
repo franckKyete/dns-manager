@@ -454,3 +454,30 @@ async fn what_a_killed_daemon_left_of_a_check_is_removed() {
     // This Caddyfile is not copied, so nothing else would replace the file.
     host.render(&desired(THREE)).await;
 }
+
+/// With the real `caddy adapt`: it decides which names get a certificate.
+#[tokio::test]
+async fn a_name_under_a_wildcard_site_of_the_user_asks_for_a_certificate_of_its_own() {
+    let host = host("*.myapp.test {\n\trespond \"every other name\"\n}");
+    let checked = host.render(&desired(THREE)).await;
+    let contents = checked.file.artifact.contents();
+    assert_eq!(served(&checked).len(), 3, "{contents}");
+
+    fs::write(host.check_dir().join("file.caddy"), contents).unwrap();
+    let whole = host.check_dir().join("Caddyfile");
+    let caddyfile = fs::read_to_string(host.caddyfile()).unwrap();
+    let import = format!("import {}", host.check_dir().join("file.caddy").display());
+    fs::write(&whole, caddyfile.replace(IMPORT_LINE, &import)).unwrap();
+    let adapted = CaddyAdapt::new(Duration::from_secs(60))
+        .adapt(&whole)
+        .await
+        .unwrap();
+    let adapted: serde_json::Value = serde_json::from_slice(&adapted).unwrap();
+    let automated = &adapted["apps"]["tls"]["certificates"]["automate"];
+    for (hostname, _) in THREE {
+        let asked = automated
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == hostname));
+        assert!(asked, "{hostname}: {automated}");
+    }
+}

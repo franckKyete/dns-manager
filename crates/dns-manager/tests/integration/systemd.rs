@@ -1,10 +1,10 @@
 //! A stand-in for systemd: a private system bus, and just enough of systemd's bus interface to
-//! start, stop, restart, and enable two real services.
+//! start, stop, reload, restart, and enable three real services.
 //!
 //! It is not systemd. It reads no unit files, applies no sandboxing, and does not restart what
-//! fails. It does copy two rules that the daemon has to live with: a service may start only 5
-//! times in 10 seconds, and a caller other than root may only do what
-//! `packaging/50-dns-manager.rules` allows.
+//! fails. What it runs for each service follows the unit of that service. It does copy two rules
+//! that the daemon has to live with: a service may start only 5 times in 10 seconds, and a caller
+//! other than root may only do what `packaging/50-dns-manager.rules` allows.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +31,20 @@ use crate::host::{PROGRAM, SUITE_DIR, eventually};
 
 pub const DNSMASQ: &str = "dnsmasq.service";
 pub const DAEMON: &str = "dns-manager.service";
+pub const CADDY: &str = "caddy.service";
+
+/// The user `dns-manager` of the fixtures.
+const SERVICE_UID: u32 = 801;
+const CADDYFILE: &str = "/etc/caddy/Caddyfile";
+/// As the unit of Caddy sets it, which has its data in `/var/lib/caddy` this way.
+const CADDY_ENV: [(&str, &str); 4] = [
+    ("HOME", "/var/lib/caddy"),
+    ("XDG_DATA_HOME", "/var/lib"),
+    ("XDG_CONFIG_HOME", "/etc"),
+    ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+];
+/// Caddy says that it is ready like the daemon does, but on its own socket.
+const CADDY_NOTIFY_SOCKET: &str = "/run/systemd/notify-caddy";
 
 /// Where everybody looks for the system bus.
 const BUS_SOCKET: &str = "/run/dbus/system_bus_socket";
@@ -50,13 +64,16 @@ const DNSMASQ_PID_FILE: &str = "/run/dnsmasq.pid";
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+/// `TimeoutStopSec=` of Caddy, which waits for open event streams when asked to stop.
+const CADDY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// systemd's `DefaultStartLimitBurst=` and `DefaultStartLimitIntervalSec=`.
 const START_LIMIT: (usize, Duration) = (5, Duration::from_secs(10));
 
 type Changes = Vec<(String, String, String)>;
 
 pub struct Systemd {
-    units: Arc<[Unit; 2]>,
+    units: Arc<[Unit; 3]>,
     bus: Child,
     _connection: Connection,
     /// Serves the connection.
@@ -79,22 +96,10 @@ impl Systemd {
             UnixStream::connect(BUS_SOCKET).map_err(|error| error.to_string())
         });
 
-        let notifications = Arc::new(Mutex::new(Vec::new()));
-        let socket = UnixDatagram::bind(NOTIFY_SOCKET).unwrap();
-        fs::set_permissions(NOTIFY_SOCKET, Permissions::from_mode(0o777)).unwrap();
-        let received = Arc::clone(&notifications);
-        // Always reads, because a full queue would block the daemon.
-        thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            while let Ok(length) = socket.recv(&mut buffer) {
-                let message = String::from_utf8_lossy(&buffer[..length]).into_owned();
-                received.lock().unwrap().push(message);
-            }
-        });
-
         let units = Arc::new([
             Unit::new(DNSMASQ, Ready::PidFile),
-            Unit::new(DAEMON, Ready::Notification(notifications)),
+            Unit::new(DAEMON, Ready::Notification(listen(NOTIFY_SOCKET))),
+            Unit::new(CADDY, Ready::Notification(listen(CADDY_NOTIFY_SOCKET))),
         ]);
         let runtime = Runtime::new().unwrap();
         let connection = runtime.block_on(serve(&units)).unwrap();
@@ -114,6 +119,17 @@ impl Systemd {
 
     pub fn enable(&self, unit: &str) {
         self.unit(unit).state.lock().unwrap().enabled = true;
+    }
+
+    /// As if the package of the unit were not installed, or were installed again.
+    pub fn set_installed(&self, unit: &str, installed: bool) {
+        let unit = self.unit(unit);
+        unit.installed.store(installed, Ordering::Relaxed);
+    }
+
+    /// How often the unit was told to read its configuration again.
+    pub fn reloads(&self, unit: &str) -> usize {
+        self.unit(unit).state.lock().unwrap().reloads
     }
 
     /// `ActiveState`, and whether the unit starts at boot.
@@ -149,6 +165,8 @@ pub enum Job {
     Start,
     Stop,
     Restart,
+    Reload,
+    ReloadOrRestart,
 }
 
 /// How a unit tells that it has started.
@@ -160,6 +178,7 @@ enum Ready {
 
 struct Unit {
     name: &'static str,
+    installed: AtomicBool,
     ready: Ready,
     journal: PathBuf,
     /// Held during a job, so there is one at a time.
@@ -171,6 +190,7 @@ struct State {
     active: &'static str,
     enabled: bool,
     starts: usize,
+    reloads: usize,
     recent_starts: VecDeque<Instant>,
 }
 
@@ -178,6 +198,7 @@ impl Unit {
     fn new(name: &'static str, ready: Ready) -> Self {
         Self {
             name,
+            installed: AtomicBool::new(true),
             ready,
             journal: format!("{SUITE_DIR}/{name}.log").into(),
             process: Mutex::new(None),
@@ -185,6 +206,7 @@ impl Unit {
                 active: "inactive",
                 enabled: false,
                 starts: 0,
+                reloads: 0,
                 recent_starts: VecDeque::new(),
             }),
         }
@@ -203,11 +225,21 @@ impl Unit {
         if job == Job::Start && running {
             return "done";
         }
+        if job == Job::Reload || (job == Job::ReloadOrRestart && running) {
+            // A service that does not run cannot be reloaded, and one whose reload fails runs on.
+            if !running {
+                return "failed";
+            }
+            self.enter("reloading");
+            let reloaded = self.reload();
+            self.enter("active");
+            return if reloaded { "done" } else { "failed" };
+        }
         if let Some(mut child) = process.take()
             && running
         {
             self.enter("deactivating");
-            stop(&mut child);
+            stop(&mut child, self.stop_timeout());
         }
         if job == Job::Stop {
             self.enter("inactive");
@@ -236,11 +268,7 @@ impl Unit {
     }
 
     fn start(&self) -> Option<Child> {
-        let mut journal = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.journal)
-            .unwrap();
+        let mut journal = self.journal();
         {
             let mut state = self.state.lock().unwrap();
             let (burst, interval) = START_LIMIT;
@@ -253,6 +281,16 @@ impl Unit {
             state.starts += 1;
         }
         writeln!(journal, "== start").unwrap();
+        // `ExecStartPre=` of Caddy.
+        if self.name == CADDY
+            && !run_to_end(
+                caddy(&["validate", "--config", CADDYFILE]),
+                &journal,
+                START_TIMEOUT,
+            )
+        {
+            return None;
+        }
         self.ready.reset();
         let mut child = self
             .command()
@@ -273,8 +311,41 @@ impl Unit {
             thread::sleep(Duration::from_millis(10));
         }
         writeln!(journal, "== not ready within {START_TIMEOUT:?}").unwrap();
-        stop(&mut child);
+        stop(&mut child, self.stop_timeout());
         None
+    }
+
+    fn journal(&self) -> File {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.journal)
+            .unwrap()
+    }
+
+    fn stop_timeout(&self) -> Duration {
+        if self.name == CADDY {
+            CADDY_STOP_TIMEOUT
+        } else {
+            STOP_TIMEOUT
+        }
+    }
+
+    /// `ExecReload=`. Only Caddy has one here.
+    fn reload(&self) -> bool {
+        if self.name != CADDY {
+            return false;
+        }
+        self.state.lock().unwrap().reloads += 1;
+        let mut journal = self.journal();
+        writeln!(journal, "== reload").unwrap();
+        let succeeded = run_to_end(
+            caddy(&["reload", "--config", CADDYFILE, "--force"]),
+            &journal,
+            RELOAD_TIMEOUT,
+        );
+        writeln!(journal, "== reload succeeded: {succeeded}").unwrap();
+        succeeded
     }
 
     fn command(&self) -> Command {
@@ -285,6 +356,11 @@ impl Unit {
                 .args(["--keep-in-foreground", "--user=dnsmasq"])
                 .arg(format!("--pid-file={DNSMASQ_PID_FILE}"))
                 .args(["--log-facility=-", "--log-queries"]);
+            return command;
+        }
+        if self.name == CADDY {
+            let mut command = caddy(&["run", "--environ", "--config", CADDYFILE]);
+            command.env("NOTIFY_SOCKET", CADDY_NOTIFY_SOCKET);
             return command;
         }
         // What `packaging/dns-manager.service` asks for, without its sandbox.
@@ -302,7 +378,8 @@ impl Unit {
                 "--config",
                 "/etc/dns-manager/config.toml",
             ])
-            .env("NOTIFY_SOCKET", NOTIFY_SOCKET);
+            .env("NOTIFY_SOCKET", NOTIFY_SOCKET)
+            .env("HOME", "/var/lib/dns-manager");
         command
     }
 }
@@ -328,11 +405,66 @@ impl Ready {
     }
 }
 
-fn stop(child: &mut Child) {
+/// The socket of `sd_notify`, and what arrived on it.
+fn listen(path: &str) -> Arc<Mutex<Vec<String>>> {
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let socket = UnixDatagram::bind(path).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o777)).unwrap();
+    let received = Arc::clone(&notifications);
+    // Always reads, because a full queue would block the sender.
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(length) = socket.recv(&mut buffer) {
+            let message = String::from_utf8_lossy(&buffer[..length]).into_owned();
+            received.lock().unwrap().push(message);
+        }
+    });
+    notifications
+}
+
+/// `caddy` as its unit runs it: as the user `caddy`, which may listen on ports 80 and 443.
+fn caddy(args: &[&str]) -> Command {
+    let mut command = Command::new("setpriv");
+    command
+        .args(["--reuid=caddy", "--regid=caddy", "--init-groups"])
+        .args([
+            "--inh-caps=+net_bind_service",
+            "--ambient-caps=+net_bind_service",
+        ])
+        .arg("caddy")
+        .args(args)
+        .env_clear()
+        .envs(CADDY_ENV);
+    command
+}
+
+/// Whether the command succeeded within the limit.
+fn run_to_end(mut command: Command, journal: &File, limit: Duration) -> bool {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(journal.try_clone().unwrap())
+        .stderr(journal.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop(child: &mut Child, limit: Duration) {
     let pid = Pid::from_raw(child.id().try_into().unwrap()).unwrap();
     // It may have ended just now.
     let _ = kill_process(pid, Signal::TERM);
-    let deadline = Instant::now() + STOP_TIMEOUT;
+    let deadline = Instant::now() + limit;
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             child.kill().unwrap();
@@ -345,7 +477,7 @@ fn unit_path(name: &str) -> String {
     format!("/org/freedesktop/systemd1/unit/{name}")
 }
 
-async fn serve(units: &Arc<[Unit; 2]>) -> zbus::Result<Connection> {
+async fn serve(units: &Arc<[Unit; 3]>) -> zbus::Result<Connection> {
     let manager = Manager {
         units: Arc::clone(units),
         last_job: AtomicU32::new(0),
@@ -361,13 +493,16 @@ async fn serve(units: &Arc<[Unit; 2]>) -> zbus::Result<Connection> {
 }
 
 struct Manager {
-    units: Arc<[Unit; 2]>,
+    units: Arc<[Unit; 3]>,
     last_job: AtomicU32,
 }
 
 impl Manager {
     fn index(&self, name: &str) -> fdo::Result<usize> {
-        let found = self.units.iter().position(|unit| unit.name == name);
+        let found = self
+            .units
+            .iter()
+            .position(|unit| unit.name == name && unit.installed.load(Ordering::Relaxed));
         found.ok_or_else(|| fdo::Error::FileNotFound(format!("Unit {name} not found.")))
     }
 
@@ -379,10 +514,7 @@ impl Manager {
         emitter: SignalEmitter<'_>,
     ) -> fdo::Result<OwnedObjectPath> {
         let index = self.index(name)?;
-        let allowed = job == Job::Restart && name == DNSMASQ;
-        if !allowed {
-            require_root(emitter.connection(), header).await?;
-        }
+        authorize(emitter.connection(), header, job, name).await?;
         let id = self.last_job.fetch_add(1, Ordering::Relaxed) + 1;
         let path = ObjectPath::try_from(format!("/org/freedesktop/systemd1/job/{id}")).unwrap();
         let units = Arc::clone(&self.units);
@@ -396,15 +528,38 @@ impl Manager {
     }
 }
 
-async fn require_root(connection: &Connection, header: &Header<'_>) -> fdo::Result<()> {
+async fn caller_uid(connection: &Connection, header: &Header<'_>) -> fdo::Result<u32> {
     let caller = header.sender().unwrap().to_owned();
     let bus = DBusProxy::new(connection).await?;
-    match bus.get_connection_unix_user(caller.into()).await? {
+    bus.get_connection_unix_user(caller.into()).await
+}
+
+async fn require_root(connection: &Connection, header: &Header<'_>) -> fdo::Result<()> {
+    match caller_uid(connection, header).await? {
         0 => Ok(()),
-        uid => Err(fdo::Error::AccessDenied(format!(
-            "not allowed to uid {uid}"
-        ))),
+        uid => Err(denied(uid)),
     }
+}
+
+/// Root may do anything. The daemon may do what the polkit rule in `packaging/` allows it.
+async fn authorize(
+    connection: &Connection,
+    header: &Header<'_>,
+    job: Job,
+    unit: &str,
+) -> fdo::Result<()> {
+    let uid = caller_uid(connection, header).await?;
+    let managed = unit == DNSMASQ || unit == CADDY;
+    let verb = matches!(job, Job::Reload | Job::Restart | Job::ReloadOrRestart);
+    if uid == 0 || (uid == SERVICE_UID && managed && verb) {
+        Ok(())
+    } else {
+        Err(denied(uid))
+    }
+}
+
+fn denied(uid: u32) -> fdo::Error {
+    fdo::Error::AccessDenied(format!("not allowed to uid {uid}"))
 }
 
 #[interface(name = "org.freedesktop.systemd1.Manager")]
@@ -446,6 +601,27 @@ impl Manager {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<OwnedObjectPath> {
         self.queue(Job::Restart, name, &header, emitter).await
+    }
+
+    async fn reload_unit(
+        &self,
+        name: &str,
+        _mode: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        self.queue(Job::Reload, name, &header, emitter).await
+    }
+
+    async fn reload_or_restart_unit(
+        &self,
+        name: &str,
+        _mode: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        self.queue(Job::ReloadOrRestart, name, &header, emitter)
+            .await
     }
 
     async fn enable_unit_files(
@@ -500,7 +676,7 @@ impl Manager {
 }
 
 /// `None` stands for every unit that is not installed.
-struct UnitObject(Option<(Arc<[Unit; 2]>, usize)>);
+struct UnitObject(Option<(Arc<[Unit; 3]>, usize)>);
 
 impl UnitObject {
     fn unit(&self) -> Option<&Unit> {
