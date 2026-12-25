@@ -31,6 +31,7 @@ pub fn run() -> ExitCode {
         Command::Reload(args) => commands::reload::run(&args, &paths),
         Command::Version(args) => commands::version::run(&args, &paths),
         Command::Completions(args) => commands::completions::run(&args),
+        Command::Slug(args) => commands::slug::run(&args),
         Command::Bootstrap(args) => commands::bootstrap::run(&args),
         Command::Teardown(args) => commands::teardown::run(&args),
         Command::Daemon(args) => commands::daemon::run(args, paths),

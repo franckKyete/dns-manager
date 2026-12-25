@@ -31,6 +31,8 @@ pub enum Command {
     Version(OutputArgs),
     /// Print a shell completion script
     Completions(CompletionsArgs),
+    /// Turn any text, such as a branch name, into a hostname label
+    Slug(SlugArgs),
     /// Prepare this host for the daemon (run as root)
     Bootstrap(ChangeArgs),
     /// Reverse everything bootstrap changed (run as root)
@@ -51,6 +53,15 @@ pub struct OutputArgs {
 pub struct CompletionsArgs {
     /// Shell to generate the script for
     pub shell: clap_complete::Shell,
+}
+
+#[derive(Debug, Args)]
+pub struct SlugArgs {
+    /// Text to make the label from
+    pub text: String,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Options of commands that change the host.
