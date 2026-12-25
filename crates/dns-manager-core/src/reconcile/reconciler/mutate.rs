@@ -1,6 +1,8 @@
 //! Changes of the Desired State that callers ask for. The rules are in `registry`; this is where
 //! their result is saved.
 
+use std::collections::BTreeSet;
+
 use tokio::sync::oneshot;
 
 use super::{Input, Reconciler, ReconcilerHandle, stopped};
@@ -8,6 +10,7 @@ use crate::domain::hostname::Hostname;
 use crate::domain::route::Route;
 use crate::error::Result;
 use crate::registry::{self, Caller, Context, Request};
+use crate::state::State;
 use crate::time::Timestamp;
 
 /// A request on its way to the single writer.
@@ -25,8 +28,11 @@ pub struct Mutated {
     /// `false` if the request asked for what is already so. Nothing is saved then, unless an
     /// earlier save had failed.
     pub changed: bool,
-    pub hostname: Hostname,
-    /// The stored Route. `None` after it was unregistered.
+    /// Of the request, if it names one.
+    pub hostname: Option<Hostname>,
+    /// The port that was reserved or released, or that a registration had reserved.
+    pub port: Option<u16>,
+    /// The stored Route of `hostname`. `None` after it was unregistered.
     pub route: Option<Route>,
 }
 
@@ -69,6 +75,11 @@ impl Reconciler {
             .iter()
             .find_map(|lane| lane.subsystem.user_sites());
         let user_sites = user_sites.unwrap_or_default();
+        let listening = if request.needs_listening_ports() {
+            self.network.listening_ports().await?
+        } else {
+            BTreeSet::new()
+        };
         let context = Context {
             config: &config,
             caller,
@@ -76,6 +87,7 @@ impl Reconciler {
             // The one that `change` gives the state.
             revision: self.issued + 1,
             now: Timestamp::now(),
+            listening: &listening,
         };
         let outcome = registry::apply(&self.state, &context, request)?;
         let changed = outcome.state.is_some();
@@ -89,8 +101,47 @@ impl Reconciler {
         Ok(Mutated {
             revision: self.state.revision,
             changed,
-            route: self.state.routes.get(&outcome.hostname).cloned(),
+            route: outcome
+                .hostname
+                .as_ref()
+                .and_then(|name| self.state.routes.get(name))
+                .cloned(),
             hostname: outcome.hostname,
+            port: outcome.port,
         })
+    }
+
+    /// The part of the audit that releases the port reservations no Route ever used.
+    pub(super) async fn release_unused_ports(&mut self) {
+        let now = Timestamp::now();
+        // Most audits have nothing to release, and then need not look at the ports.
+        if registry::release_unused(&self.state, now, &BTreeSet::new()).is_none() {
+            return;
+        }
+        let listening = match self.network.listening_ports().await {
+            Ok(listening) => listening,
+            Err(error) => {
+                tracing::warn!(%error, "port reservations are kept");
+                return;
+            }
+        };
+        let Some(state) = registry::release_unused(&self.state, now, &listening) else {
+            return;
+        };
+        let ports = |state: &State| {
+            state
+                .port_allocations
+                .keys()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        };
+        let released: Vec<u16> = ports(&self.state)
+            .difference(&ports(&state))
+            .copied()
+            .collect();
+        // A failed save is logged there, and the next audit tries again.
+        if self.change(state).await.is_ok() {
+            tracing::info!(?released, "released port reservations that were never used");
+        }
     }
 }

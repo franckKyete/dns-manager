@@ -346,6 +346,7 @@ impl Reconciler {
             if self.unsaved && self.accept(self.state.clone()).await.is_ok() {
                 self.publish_desired();
             }
+            self.release_unused_ports().await;
         }
         let confirm_at = self.address.confirm_at(network.debounce_interval);
         if now >= self.polled_at + self.poll_interval(network)

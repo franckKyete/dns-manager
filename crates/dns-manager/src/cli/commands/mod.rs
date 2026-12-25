@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod doctor;
 pub mod get;
 pub mod list;
+pub mod port;
 pub mod register;
 pub mod reload;
 pub mod slug;

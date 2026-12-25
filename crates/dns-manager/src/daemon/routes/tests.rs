@@ -453,3 +453,47 @@ async fn after_a_restart_the_first_run_that_succeeds_drops_what_is_not_stored() 
     let report = unregister(&daemon, "old.a.test").await.unwrap();
     assert_eq!(report["applied"], true);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ports_are_allocated_and_released_over_the_socket() {
+    let daemon = start().await;
+    let allocate = |body: Value| {
+        answer(&daemon, move |paths| {
+            client::post_json(paths, api::PORTS, body.to_string())
+        })
+    };
+    let first = allocate(json!({ "hostname": "api.a.test" })).await.unwrap();
+    assert_eq!(first["hostname"], "api.a.test");
+    let port = u16::try_from(first["port"].as_u64().unwrap()).unwrap();
+    let again = allocate(json!({ "hostname": "api.a.test" })).await.unwrap();
+    assert_eq!(again, first);
+
+    let body = json!({ "allocate_port": true });
+    let route = put(&daemon, "api.a.test", body, WaitParams::default()).await;
+    let route = route.unwrap();
+    assert_eq!(route["upstream"]["host"], "localhost");
+    assert_eq!(route["upstream"]["port"], port);
+    let mut body = to_port(1000);
+    body["allocate_port"] = json!(true);
+    let both = put(&daemon, "x.a.test", body, WaitParams::default()).await;
+    assert_eq!(both.unwrap_err().code, ErrorCode::InvalidRequest);
+
+    let release = |port: u16| {
+        let path = api::port(port);
+        answer(&daemon, move |paths| client::delete(paths, &path, WAIT))
+    };
+    assert_eq!(
+        release(port).await.unwrap_err().code,
+        ErrorCode::PortConflict
+    );
+    unregister(&daemon, "api.a.test").await.unwrap();
+    // The last Route took the reservation with it.
+    assert_eq!(release(port).await.unwrap()["released"], false);
+    let other = allocate(json!({})).await.unwrap();
+    let other = u16::try_from(other["port"].as_u64().unwrap()).unwrap();
+    assert_eq!(release(other).await.unwrap()["released"], true);
+    assert_eq!(
+        release(0).await.unwrap_err().code,
+        ErrorCode::InvalidRequest
+    );
+}

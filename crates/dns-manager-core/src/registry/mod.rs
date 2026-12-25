@@ -1,10 +1,13 @@
 //! The rules for changing what is registered. Nothing here does I/O: a request and the Desired
 //! State give a new state or an error, and the Reconciler saves it.
 
+mod ports;
 mod routes;
 #[cfg(test)]
 mod tests;
 pub mod upstream;
+
+use std::collections::BTreeSet;
 
 use crate::config::Config;
 use crate::domain::hostname::Hostname;
@@ -16,6 +19,8 @@ use crate::time::Timestamp;
 
 /// The label of an Owner that gives none.
 pub const DEFAULT_LABEL: &str = "default";
+
+pub use ports::release_unused;
 
 /// Who asks. The uid comes from the socket, never from the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +35,24 @@ pub enum Request {
     Register(Registration),
     /// The hostname, as given.
     Unregister(String),
+    /// Reserve a port, for the hostname if one is given.
+    AllocatePort {
+        hostname: Option<String>,
+        /// [`DEFAULT_LABEL`] if `None`.
+        label: Option<String>,
+    },
+    ReleasePort(u16),
+}
+
+impl Request {
+    /// Whether the answer depends on which ports something listens on.
+    pub fn needs_listening_ports(&self) -> bool {
+        match self {
+            Self::Register(registration) => registration.allocate_port,
+            Self::AllocatePort { .. } => true,
+            Self::Unregister(_) | Self::ReleasePort(_) => false,
+        }
+    }
 }
 
 /// Everything that `register` is asked for. Nothing in it is checked yet.
@@ -39,6 +62,8 @@ pub struct Registration {
     /// [`DEFAULT_LABEL`] if `None`.
     pub label: Option<String>,
     pub upstream: Upstream,
+    /// Reserve a port and use it instead of the one of `upstream`.
+    pub allocate_port: bool,
     pub wildcard: bool,
     pub insecure_upstream_tls: bool,
     pub host_header: Option<String>,
@@ -59,6 +84,7 @@ impl Registration {
             hostname: hostname.into(),
             label: None,
             upstream,
+            allocate_port: false,
             wildcard: false,
             insecure_upstream_tls: false,
             host_header: None,
@@ -80,13 +106,18 @@ pub struct Context<'a> {
     /// The revision that the state gets if the request changes it.
     pub revision: u64,
     pub now: Timestamp,
+    /// The TCP ports that something on this host listens on. Only needed if
+    /// [`Request::needs_listening_ports`].
+    pub listening: &'a BTreeSet<u16>,
 }
 
 /// The result of a request that is allowed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
-    /// The hostname of the request, parsed.
-    pub hostname: Hostname,
+    /// The hostname of the request, parsed, if it has one.
+    pub hostname: Option<Hostname>,
+    /// The port that was reserved or released, or that a registration had reserved.
+    pub port: Option<u16>,
     /// The new state. `None` if the request asks for what is already so.
     pub state: Option<State>,
 }
@@ -96,5 +127,9 @@ pub fn apply(state: &State, context: &Context<'_>, request: &Request) -> Result<
     match request {
         Request::Register(registration) => routes::register(state, context, registration),
         Request::Unregister(hostname) => routes::unregister(state, context, hostname),
+        Request::AllocatePort { hostname, label } => {
+            ports::allocate(state, context, hostname.as_deref(), label.as_deref())
+        }
+        Request::ReleasePort(port) => ports::release(state, context, *port),
     }
 }

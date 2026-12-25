@@ -25,6 +25,7 @@ fn help_lists_every_planned_command() {
         "unregister",
         "list",
         "get",
+        "port",
         "status",
         "doctor",
         "reload",

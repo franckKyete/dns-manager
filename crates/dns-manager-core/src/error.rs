@@ -41,6 +41,10 @@ pub enum ErrorCode {
     Timeout,
     /// The user's own Caddyfile serves this name (ADR-0007).
     SiteConflict,
+    /// Another Owner reserved the port.
+    PortConflict,
+    /// No port of the range is free.
+    PortUnavailable,
     /// This version cannot do that yet.
     Unsupported,
     /// The daemon, or a service it depends on, cannot be reached.
@@ -64,7 +68,9 @@ impl ErrorCode {
             | Self::NameReserved
             | Self::UpstreamForbidden
             | Self::Forbidden
-            | Self::SiteConflict => ExitCategory::Conflict,
+            | Self::SiteConflict
+            | Self::PortConflict
+            | Self::PortUnavailable => ExitCategory::Conflict,
             Self::NotFound | Self::ZoneNotManaged => ExitCategory::NotFound,
             Self::ApplyFailed => ExitCategory::Runtime,
             Self::Timeout | Self::DaemonUnreachable => ExitCategory::Unavailable,
@@ -88,6 +94,8 @@ impl ErrorCode {
             Self::ApplyFailed => "apply-failed",
             Self::Timeout => "timeout",
             Self::SiteConflict => "site-conflict",
+            Self::PortConflict => "port-conflict",
+            Self::PortUnavailable => "port-unavailable",
             Self::Unsupported => "unsupported",
             Self::DaemonUnreachable => "daemon-unreachable",
             Self::Unknown => "unknown",
@@ -190,6 +198,8 @@ mod tests {
             (ErrorCode::ApplyFailed, 5),
             (ErrorCode::Timeout, 6),
             (ErrorCode::SiteConflict, 3),
+            (ErrorCode::PortConflict, 3),
+            (ErrorCode::PortUnavailable, 3),
             (ErrorCode::Unsupported, 2),
             (ErrorCode::DaemonUnreachable, 6),
             (ErrorCode::Unknown, 1),
