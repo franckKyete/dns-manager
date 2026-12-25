@@ -80,7 +80,8 @@ fn wait_limit(text: &str) -> Result<Duration, String> {
                   Each `register` waits for Caddy to reload, and reloads are at least a second \
                   apart. A script that registers many Routes in a loop is much faster with \
                   `--no-wait`: the Routes then share one reload, and `dns-manager list` shows \
-                  when they are applied."
+                  when they are applied. The daemon takes 16 connections of one user at a \
+                  time, so do not run more than that side by side."
 )]
 pub struct RegisterArgs {
     /// Name in a managed Zone

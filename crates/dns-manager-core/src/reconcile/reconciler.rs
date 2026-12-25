@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 use super::address::{AddressWatch, NetworkSource, facts, same_policy};
 use super::lanes::{Lane, Lanes, is_serving, service_event, unit_of};
 use super::pipeline::{self, Applied, DesiredState, Failure, Rollback, Subsystem};
-use super::routes::{RouteBook, Routes};
+use super::routes::{Left, RouteBook, Routes};
 use super::scheduler::{Cause, Ended};
 use crate::config::{Config, NetworkConfig};
 use crate::diagnostics::status::{
@@ -205,13 +205,15 @@ impl Reconciler {
             }
         });
         let (sender, inputs) = mpsc::channel(INPUTS);
+        let on_disk = setup.subsystems.iter().flat_map(|s| s.served_on_disk());
+        let on_disk = on_disk.collect();
         let lanes = Lanes::new(setup.subsystems, state.revision);
         status.update(|facts| {
             for (subsystem, revision) in lanes.input_revisions() {
                 facts.set_input_revision(subsystem, revision);
             }
         });
-        let routes = RouteBook::new(&state.routes);
+        let routes = RouteBook::new(&state.routes, on_disk);
         let store = setup.store;
         let now = Instant::now();
         Self {
@@ -744,7 +746,12 @@ impl Reconciler {
         match outcome {
             Ok(applied) => {
                 if subsystem == SubsystemId::Proxy {
-                    self.routes.applied(revision, routes, applied.left_out);
+                    if applied.not_set_up {
+                        let stopped = is_stopped(unit_state.as_deref());
+                        self.routes.not_set_up(revision, stopped);
+                    } else {
+                        self.routes.applied(revision, routes, applied.left_out);
+                    }
                 }
                 self.status.update(|facts| {
                     if applied.not_set_up {
@@ -766,15 +773,17 @@ impl Reconciler {
             }
             Err(failure) => {
                 let rolled_back = failure.rollback == Rollback::Done;
+                let in_doubt = matches!(failure.rollback, Rollback::Failed(_));
                 let unserved = failure.unserved;
                 let left_out = (*failure.left_out).clone();
                 let error = full_error(failure);
                 if subsystem == SubsystemId::Proxy {
-                    let stopped = unit_state
-                        .as_deref()
-                        .is_some_and(|state| !is_serving(state));
-                    self.routes
-                        .failed(revision, routes, left_out, &error, stopped, unserved);
+                    let left = Left {
+                        stopped: is_stopped(unit_state.as_deref()),
+                        unserved,
+                        in_doubt,
+                    };
+                    self.routes.failed(revision, routes, left_out, &error, left);
                 }
                 self.status.update(|facts| {
                     facts.record_failed(subsystem, error.clone(), rolled_back);
@@ -824,6 +833,11 @@ impl Reconciler {
             tracing::warn!("stopping although an apply has not finished");
         }
     }
+}
+
+/// Whether the unit was seen not to serve.
+fn is_stopped(active_state: Option<&str>) -> bool {
+    active_state.is_some_and(|state| !is_serving(state))
 }
 
 fn address_of(state: &State) -> Option<Ipv4Addr> {

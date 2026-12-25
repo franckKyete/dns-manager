@@ -1,6 +1,6 @@
 //! The render, validate, swap, apply, verify, and roll back sequence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -112,6 +112,13 @@ pub trait Subsystem: Send + Sync {
     /// Route must not take one of them. `None` for a service without such a configuration.
     fn user_sites(&self) -> Option<UserSites> {
         None
+    }
+
+    /// The hostnames that the files on disk tell the service to serve, live or last known good.
+    /// Read before the daemon changes them, so that it knows what may still be served. Empty for
+    /// a subsystem that serves no Routes.
+    fn served_on_disk(&self) -> BTreeSet<Hostname> {
+        BTreeSet::new()
     }
 
     /// Equal states give equal artifacts.

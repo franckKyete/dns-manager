@@ -18,9 +18,10 @@ pub struct Routes {
     pub routes: BTreeMap<Hostname, RouteStatus>,
     /// The stored Routes themselves, with the same keys.
     pub stored: BTreeMap<Hostname, Route>,
-    /// The hostnames that the proxy was last seen to serve, whether or not they are still stored.
-    /// Empty after a restart of the daemon until a run succeeds.
-    pub live: BTreeSet<Hostname>,
+    /// The hostnames that the proxy may serve, whether or not they are still stored: those of the
+    /// last run that succeeded, and those it was never seen to drop since. After a restart of the
+    /// daemon, first those of the files on disk. A name that is not in here is not served.
+    pub may_serve: BTreeSet<Hostname>,
     /// The last run of the proxy that finished, since the daemon started. A removed Route has no
     /// entry, so this is how to tell whether its removal is applied.
     pub last_run: Option<LastRun>,
@@ -63,6 +64,17 @@ pub struct LastRun {
     pub stopped: bool,
 }
 
+/// How a run that failed left the service.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Left {
+    /// The service does not run.
+    pub(super) stopped: bool,
+    /// Nothing is known to be served.
+    pub(super) unserved: bool,
+    /// The previous configuration could not be put back, so the new one may be in use.
+    pub(super) in_doubt: bool,
+}
+
 /// Keeps the facts that [`Routes`] follows from. The Reconciler owns it.
 ///
 /// A Route is compared as a whole, so a changed one is neither applied nor failed until a run has
@@ -73,6 +85,8 @@ pub(super) struct RouteBook {
     /// The versions that the proxy serves. Not known after a restart of the daemon until a run
     /// succeeds.
     live: BTreeMap<Hostname, Route>,
+    /// See [`Routes::may_serve`].
+    may_serve: BTreeSet<Hostname>,
     /// The versions that could not be applied, and why.
     failed: BTreeMap<Hostname, (Route, DaemonError)>,
     last_run: Option<LastRun>,
@@ -80,8 +94,12 @@ pub(super) struct RouteBook {
 }
 
 impl RouteBook {
-    pub(super) fn new(stored: &BTreeMap<Hostname, Route>) -> Self {
-        let mut book = Self::default();
+    /// `may_serve` is what the proxy was told to serve before the daemon started.
+    pub(super) fn new(stored: &BTreeMap<Hostname, Route>, may_serve: BTreeSet<Hostname>) -> Self {
+        let mut book = Self {
+            may_serve,
+            ..Self::default()
+        };
         book.set_desired(stored);
         book
     }
@@ -108,23 +126,40 @@ impl RouteBook {
                 self.failed.insert(hostname, (route, error));
             }
         }
+        self.may_serve = routes.keys().cloned().collect();
         self.live = routes;
         self.finish_run(revision, None, false);
     }
 
+    /// A run for `revision` found nothing to do, because the host is not set up for the proxy and
+    /// no Route is stored. Unless it is `stopped`, it may still serve what it did.
+    pub(super) fn not_set_up(&mut self, revision: u64, stopped: bool) {
+        self.failed.clear();
+        self.live.clear();
+        if stopped {
+            self.may_serve.clear();
+        }
+        self.finish_run(revision, None, stopped);
+    }
+
     /// A run for `revision`, which was given `routes`, failed with `error`. The proxy serves what
-    /// it served before, unless it is `stopped`, or `unserved`: not known to serve any of it.
+    /// it served before, unless `left` says otherwise.
     pub(super) fn failed(
         &mut self,
         revision: u64,
         routes: BTreeMap<Hostname, Route>,
         mut left_out: LeftOut,
         error: &DaemonError,
-        stopped: bool,
-        unserved: bool,
+        left: Left,
     ) {
-        if stopped || unserved {
+        if left.stopped || left.unserved {
             self.live.clear();
+        }
+        if left.stopped {
+            self.may_serve.clear();
+        } else if left.in_doubt {
+            let new = routes.keys().filter(|name| !left_out.contains_key(name));
+            self.may_serve.extend(new.cloned());
         }
         self.failed.clear();
         for (hostname, route) in routes {
@@ -136,7 +171,7 @@ impl RouteBook {
             let error = own.unwrap_or_else(|| error.clone());
             self.failed.insert(hostname, (route, error));
         }
-        self.finish_run(revision, Some(error.clone()), stopped);
+        self.finish_run(revision, Some(error.clone()), left.stopped);
     }
 
     fn finish_run(&mut self, revision: u64, error: Option<DaemonError>, stopped: bool) {
@@ -169,7 +204,7 @@ impl RouteBook {
         let next = Routes {
             routes: self.stored.iter().map(status).collect(),
             stored: self.stored.clone(),
-            live: self.live.keys().cloned().collect(),
+            may_serve: self.may_serve.clone(),
             last_run: self.last_run.clone(),
         };
         self.sender.send_if_modified(|current| {
@@ -229,7 +264,7 @@ mod tests {
     #[test]
     fn a_changed_route_is_neither_applied_nor_failed_until_a_run() {
         let stored = routes(&[("a.test", 1), ("b.test", 1)]);
-        let mut book = RouteBook::new(&stored);
+        let mut book = RouteBook::new(&stored, BTreeSet::new());
         assert_eq!(seen(&book, "a.test"), (false, None));
         let left_out = [(name("b.test"), error("site-conflict"))].into();
         book.applied(1, stored, left_out);
@@ -244,13 +279,19 @@ mod tests {
     #[test]
     fn a_failed_run_fails_only_what_it_had_to_apply() {
         let first = routes(&[("a.test", 1), ("b.test", 1)]);
-        let mut book = RouteBook::new(&first);
+        let mut book = RouteBook::new(&first, BTreeSet::new());
         book.applied(1, first, LeftOut::new());
 
         let second = routes(&[("a.test", 1), ("b.test", 2), ("c.test", 2)]);
         book.set_desired(&second);
         let left_out = [(name("c.test"), error("bad route"))].into();
-        book.failed(2, second.clone(), left_out, &error("reload"), false, false);
+        book.failed(
+            2,
+            second.clone(),
+            left_out,
+            &error("reload"),
+            Left::default(),
+        );
         assert_eq!(seen(&book, "a.test"), (true, None));
         assert_eq!(seen(&book, "b.test"), (false, Some("reload".into())));
         assert_eq!(seen(&book, "c.test"), (false, Some("bad route".into())));
@@ -259,7 +300,50 @@ mod tests {
         assert_eq!(last_run.error, Some(error("reload")));
 
         // A proxy that is down serves nothing.
-        book.failed(2, second, LeftOut::new(), &error("down"), true, false);
+        let unserved = Left {
+            unserved: true,
+            ..Left::default()
+        };
+        book.failed(2, second.clone(), LeftOut::new(), &error("down"), unserved);
         assert_eq!(seen(&book, "a.test"), (false, Some("down".into())));
+        // Not known to serve them, but not seen to drop them either.
+        assert_eq!(may_serve(&book), ["a.test", "b.test"]);
+        let stopped = Left {
+            stopped: true,
+            ..Left::default()
+        };
+        book.failed(2, second, LeftOut::new(), &error("down"), stopped);
+        assert!(may_serve(&book).is_empty());
+    }
+
+    fn may_serve(book: &RouteBook) -> Vec<String> {
+        let routes = book.subscribe().borrow().clone();
+        routes.may_serve.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn what_was_served_before_the_start_is_only_forgotten_once_it_is_seen_to_be_gone() {
+        let old: BTreeSet<_> = [name("old.test")].into();
+        let mut book = RouteBook::new(&BTreeMap::new(), old.clone());
+        book.failed(
+            1,
+            BTreeMap::new(),
+            LeftOut::new(),
+            &error("x"),
+            Left::default(),
+        );
+        book.not_set_up(1, false);
+        assert_eq!(may_serve(&book), ["old.test"]);
+        book.applied(2, BTreeMap::new(), LeftOut::new());
+        assert!(may_serve(&book).is_empty());
+
+        // A new version that could not be taken back may be in use.
+        let new = routes(&[("new.test", 3)]);
+        let in_doubt = Left {
+            in_doubt: true,
+            ..Left::default()
+        };
+        book.failed(3, new, LeftOut::new(), &error("x"), in_doubt);
+        assert_eq!(may_serve(&book), ["new.test"]);
     }
 }

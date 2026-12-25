@@ -1,6 +1,7 @@
 //! The requests about Routes through the control socket and the client of the command line, with a
 //! real Reconciler and a proxy that lives in memory.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,6 +10,7 @@ use async_trait::async_trait;
 use dns_manager_core::config::{self, NetworkConfig};
 use dns_manager_core::diagnostics::doctor::Doctor;
 use dns_manager_core::dns::verify::Verifier;
+use dns_manager_core::domain::hostname::Hostname;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::{EventBus, SubsystemId};
 use dns_manager_core::net::NetworkSnapshot;
@@ -48,6 +50,10 @@ struct Proxy {
     open: watch::Sender<bool>,
     live: Mutex<String>,
     good: Mutex<String>,
+    /// What the files held when the daemon started.
+    on_disk: Vec<&'static str>,
+    /// Whether the Caddyfile is broken, so that nothing can be checked.
+    broken: bool,
 }
 
 #[async_trait]
@@ -61,6 +67,10 @@ impl Subsystem for Proxy {
     fn min_interval(&self, _: &NetworkConfig) -> Duration {
         Duration::ZERO
     }
+    fn served_on_disk(&self) -> BTreeSet<Hostname> {
+        let names = self.on_disk.iter();
+        names.map(|name| name.parse().unwrap()).collect()
+    }
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
         let lines = desired.routes.iter();
         let lines = lines.map(|(name, route)| format!("{name} {}\n", route.upstream.port));
@@ -73,6 +83,9 @@ impl Subsystem for Proxy {
         Ok(*self.live.lock().unwrap() == artifact.contents())
     }
     async fn validate(&self, _: &Artifact) -> Result<()> {
+        if self.broken {
+            return Err(DaemonError::new(ErrorCode::ApplyFailed, "broken Caddyfile"));
+        }
         Ok(())
     }
     async fn swap(&self, artifact: &Artifact) -> Result<()> {
@@ -133,6 +146,11 @@ fn write_config(path: &Path, group: &str) {
 }
 
 async fn start() -> Daemon {
+    start_over(Vec::new(), false).await
+}
+
+/// A daemon that finds the names `on_disk` in the files of an earlier one.
+async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::with_root(root.path());
     for dir in [
@@ -146,8 +164,10 @@ async fn start() -> Daemon {
     write_config(&paths.config_file, &group);
     let proxy = Arc::new(Proxy {
         open: watch::Sender::new(true),
-        live: Mutex::default(),
-        good: Mutex::default(),
+        live: Mutex::new(on_disk.join("\n")),
+        good: Mutex::new(on_disk.join("\n")),
+        on_disk,
+        broken,
     });
     let units = Arc::new(FakeUnits::running(&[units::CADDY]));
     let reconciler = Reconciler::new(Setup {
@@ -403,4 +423,30 @@ async fn what_is_refused_is_not_stored() {
             .len(),
         1
     );
+}
+
+/// An `unregister` that failed, and then the daemon restarted: its memory of what Caddy serves is
+/// gone, but the files still name the Route.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_a_name_that_is_still_in_the_files_is_not_called_gone() {
+    let daemon = start_over(vec!["old.a.test"], true).await;
+    let path = no_wait().append_to(&api::route("old.a.test"));
+    let report = answer(&daemon, move |paths| client::delete(paths, &path, WAIT)).await;
+    assert_eq!(report.unwrap()["applied"], false);
+    let error = unregister(&daemon, "old.a.test").await.unwrap_err();
+    assert_stored(
+        &error,
+        ErrorCode::ApplyFailed,
+        "Caddy may serve it a little longer",
+    );
+    // A name that no file has is not held up by the broken Caddyfile.
+    let unknown = unregister(&daemon, "other.a.test").await.unwrap();
+    assert_eq!(unknown["applied"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_the_first_run_that_succeeds_drops_what_is_not_stored() {
+    let daemon = start_over(vec!["old.a.test"], false).await;
+    let report = unregister(&daemon, "old.a.test").await.unwrap();
+    assert_eq!(report["applied"], true);
 }

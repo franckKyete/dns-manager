@@ -1,6 +1,7 @@
 //! The proxy subsystem: swaps the Caddy file into place, has Caddy reload, proves it, and rolls
 //! back (ADR-0007, plan §5).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,8 +13,9 @@ use super::adapt::{self, Adapt, CADDYFILE, IMPORT_LINE};
 use super::check::{RouteCheck, blocking};
 use super::collisions::UserSites;
 use super::proof::Proof;
-use super::render::proof_version;
+use super::render::{proof_version, route_names};
 use crate::config::NetworkConfig;
+use crate::domain::hostname::Hostname;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::SubsystemId;
 use crate::managed_file::DropInFiles;
@@ -134,6 +136,17 @@ impl Subsystem for ProxyManager {
 
     fn user_sites(&self) -> Option<UserSites> {
         Some((**self.check.user_sites().borrow()).clone())
+    }
+
+    fn served_on_disk(&self) -> BTreeSet<Hostname> {
+        // A file that is not there, or cannot be read, names nothing.
+        let files = [self.files.live(), self.files.previous()];
+        let contents = files
+            .iter()
+            .filter_map(|file| fs::read_to_string(file).ok());
+        contents
+            .flat_map(|contents| route_names(&contents).collect::<Vec<_>>())
+            .collect()
     }
 
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {

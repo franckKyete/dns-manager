@@ -35,6 +35,9 @@ use crate::api::{
 /// appear twice.
 const DERIVED: [&str; 5] = ["hostname", "zone", "state", "applied", "error"];
 
+/// How much of a refused name or label goes into the log.
+const LOGGED_CHARACTERS: usize = 256;
+
 type Hostpath = std::result::Result<Path<String>, PathRejection>;
 type Params<T> = std::result::Result<Query<T>, QueryRejection>;
 
@@ -65,12 +68,15 @@ async fn register(
             return Err(DaemonError::new(ErrorCode::Internal, message));
         };
         let hostname = mutated.hostname;
-        if let Some(limit) = limit {
-            let outcome = wait_until_served(&api, &hostname, &route, limit).await;
-            log_outcome(cred, &hostname, &outcome);
-            outcome?;
-        }
-        let routes = api.reconciler.routes().borrow().clone();
+        let routes = match limit {
+            Some(limit) => {
+                let outcome = wait_until_served(&api, &hostname, &route, limit).await;
+                log_outcome(cred, &hostname, &outcome);
+                // What showed it served, not what a later change made of it.
+                outcome?
+            }
+            None => api.reconciler.routes().borrow().clone(),
+        };
         // Gone only if another request removed it just now.
         report(&api, &routes, &hostname).ok_or_else(|| not_registered(&hostname))
     };
@@ -105,7 +111,7 @@ async fn unregister(
                         .reconciler
                         .routes()
                         .borrow()
-                        .live
+                        .may_serve
                         .contains(&mutated.hostname)
             }
         };
@@ -200,6 +206,9 @@ async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Resu
                 );
             }
             Err(error) => {
+                // Refused text has no limit of its own.
+                let label: String = label.chars().take(LOGGED_CHARACTERS).collect();
+                let hostname: String = hostname.chars().take(LOGGED_CHARACTERS).collect();
                 tracing::info!(
                     uid, pid, ?label, route = ?hostname, result = %error.code, "{action} refused"
                 );
@@ -213,7 +222,7 @@ async fn change(api: &Api, cred: UCred, request: Request, label: String) -> Resu
     })
 }
 
-fn log_outcome(cred: UCred, hostname: &Hostname, outcome: &Result<()>) {
+fn log_outcome<T>(cred: UCred, hostname: &Hostname, outcome: &Result<T>) {
     if let Err(error) = outcome {
         let uid = cred.uid();
         tracing::warn!(uid, route = %hostname, %error, "a saved change is not applied");
@@ -226,10 +235,11 @@ async fn wait_until_served(
     hostname: &Hostname,
     route: &Route,
     limit: Duration,
-) -> Result<()> {
+) -> Result<Arc<Routes>> {
     let mut model = api.reconciler.routes();
     let served = waiting::until(&mut model, limit, |routes: &Arc<Routes>| {
-        served(routes, hostname, route)
+        let served = served(routes, hostname, route)?;
+        Some(served.map(|()| routes.clone()))
     });
     served.await.and_then(|result| result).map_err(|error| {
         let what = format!("`{hostname}` is stored, but Caddy does not serve it yet");
@@ -276,7 +286,13 @@ async fn wait_until_gone(api: &Api, mutated: &Mutated, limit: Duration) -> Resul
         mutated.revision
     } else {
         // Nothing to take away, so it succeeds whatever state the proxy is in.
-        if !api.reconciler.routes().borrow().live.contains(hostname) {
+        if !api
+            .reconciler
+            .routes()
+            .borrow()
+            .may_serve
+            .contains(hostname)
+        {
             return Ok(());
         }
         let status: Arc<StatusSnapshot> = api.reconciler.status().borrow().clone();
@@ -285,7 +301,7 @@ async fn wait_until_gone(api: &Api, mutated: &Mutated, limit: Duration) -> Resul
     };
     let mut model = api.reconciler.routes();
     let gone = waiting::until(&mut model, limit, |routes: &Arc<Routes>| {
-        gone(routes, revision)
+        gone(routes, hostname, revision)
     });
     gone.await.and_then(|result| result).map_err(|error| {
         let what = format!("`{hostname}` is unregistered, but Caddy may serve it a little longer");
@@ -295,7 +311,7 @@ async fn wait_until_gone(api: &Api, mutated: &Mutated, limit: Duration) -> Resul
 }
 
 /// `None` until a run for `revision` has finished.
-fn gone(routes: &Routes, revision: u64) -> Option<Result<()>> {
+fn gone(routes: &Routes, hostname: &Hostname, revision: u64) -> Option<Result<()>> {
     let run = routes.last_run.as_ref()?;
     if run.revision < revision {
         return None;
@@ -305,6 +321,11 @@ fn gone(routes: &Routes, revision: u64) -> Option<Result<()>> {
             code: ErrorCode::ApplyFailed,
             ..error.clone()
         })),
+        // A run that had nothing to do, on a host that is not set up, took nothing away.
+        None if routes.may_serve.contains(hostname) && !routes.stored.contains_key(hostname) => {
+            let message = "Caddy is not set up for dns-manager, and was not reloaded";
+            Some(Err(DaemonError::new(ErrorCode::ApplyFailed, message)))
+        }
         // A Caddy that does not run serves nothing.
         _ => Some(Ok(())),
     }
