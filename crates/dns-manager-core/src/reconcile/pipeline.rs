@@ -3,22 +3,51 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use crate::config::DnsConfig;
+use crate::config::{DnsConfig, NetworkConfig};
 use crate::domain::hostname::Hostname;
+use crate::domain::route::Route;
 use crate::domain::zone::TlsMode;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::SubsystemId;
 
+/// The minimum interval of a service that is reloaded. systemd limits how often a unit may start,
+/// which does not count reloads (ADR-0011).
+pub const MIN_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The part of the Desired State that Managed Artifacts are rendered from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DesiredState {
     pub advertised_address: Ipv4Addr,
     pub zones: BTreeMap<Hostname, TlsMode>,
     pub dns: DnsConfig,
+    pub routes: BTreeMap<Hostname, Route>,
+}
+
+/// What [`Subsystem::render`] made of the Desired State.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub artifact: Artifact,
+    /// The Routes that `artifact` does not serve although the Desired State holds them, with the
+    /// reason of each. Empty for a subsystem that does not serve Routes.
+    pub left_out: LeftOut,
+}
+
+/// Routes that could not be served, and why.
+pub type LeftOut = BTreeMap<Hostname, DaemonError>;
+
+impl From<Artifact> for Rendered {
+    /// An artifact that leaves nothing out.
+    fn from(artifact: Artifact) -> Self {
+        Self {
+            artifact,
+            left_out: LeftOut::new(),
+        }
+    }
 }
 
 /// The complete text of the Managed Artifact of one subsystem.
@@ -54,8 +83,15 @@ impl fmt::Debug for Artifact {
 pub trait Subsystem: Send + Sync {
     fn id(&self) -> SubsystemId;
 
+    /// Whether what [`render`](Self::render) reads differs between the two states. A change that
+    /// does not is none of this subsystem's business, and does not run it.
+    fn input_changed(&self, before: &DesiredState, after: &DesiredState) -> bool;
+
+    /// The least time from a run that changed something, or failed, to the next run.
+    fn min_interval(&self, network: &NetworkConfig) -> Duration;
+
     /// Equal states give equal artifacts.
-    async fn render(&self, desired: &DesiredState) -> Result<Artifact>;
+    async fn render(&self, desired: &DesiredState) -> Result<Rendered>;
 
     /// Whether the service is up and known to use the live artifact, whatever that is. This is not
     /// so before the first `commit`, or after a swap until the next one, even if the daemon
@@ -94,6 +130,8 @@ pub struct Applied {
     pub artifact_hash: String,
     /// `false` if that was already so, and nothing was touched.
     pub changed: bool,
+    /// The Routes of the Desired State that the artifact does not serve. It serves all others.
+    pub left_out: LeftOut,
 }
 
 /// Why the artifact is not in use, and what is in use instead.
@@ -103,6 +141,9 @@ pub struct Failure {
     /// What went wrong first, whatever became of the rollback.
     pub error: DaemonError,
     pub rollback: Rollback,
+    /// The Routes that rendering left out, which have a reason of their own. Empty if rendering
+    /// itself failed. Boxed to keep the error small.
+    pub left_out: Box<LeftOut>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,14 +167,21 @@ pub async fn run(
     subsystem: &dyn Subsystem,
     desired: &DesiredState,
 ) -> std::result::Result<Applied, Failure> {
+    let rendered = subsystem.render(desired).await.map_err(|error| Failure {
+        error,
+        rollback: Rollback::NotNeeded,
+        left_out: Box::default(),
+    })?;
+    let Rendered { artifact, left_out } = rendered;
     let untouched = |error| Failure {
         error,
         rollback: Rollback::NotNeeded,
+        left_out: Box::new(left_out.clone()),
     };
-    let artifact = subsystem.render(desired).await.map_err(untouched)?;
     let applied = |changed| Applied {
         artifact_hash: artifact.hash(),
         changed,
+        left_out: left_out.clone(),
     };
     // Whether the service may use something else than the last known good artifact.
     let mut in_doubt = !subsystem.is_proven().await.map_err(untouched)?;
@@ -159,7 +207,11 @@ pub async fn run(
                 Ok(()) => Rollback::Done,
                 Err(error) => Rollback::Failed(error),
             };
-            Err(Failure { error, rollback })
+            Err(Failure {
+                error,
+                rollback,
+                left_out: Box::new(left_out),
+            })
         }
     }
 }
@@ -242,6 +294,7 @@ mod tests {
                 advertised_address: Ipv4Addr::LOCALHOST,
                 zones: BTreeMap::new(),
                 dns: DnsConfig::default(),
+                routes: BTreeMap::new(),
             };
             let result = run(self, &desired).await;
             (result, self.steps.lock().unwrap().join(", "))
@@ -257,8 +310,14 @@ mod tests {
         fn id(&self) -> SubsystemId {
             SubsystemId::Dns
         }
-        async fn render(&self, _: &DesiredState) -> Result<Artifact> {
-            self.step("render").map(|()| Artifact::new(NEW))
+        fn input_changed(&self, _: &DesiredState, _: &DesiredState) -> bool {
+            true
+        }
+        fn min_interval(&self, _: &NetworkConfig) -> Duration {
+            Duration::ZERO
+        }
+        async fn render(&self, _: &DesiredState) -> Result<Rendered> {
+            self.step("render").map(|()| Artifact::new(NEW).into())
         }
         async fn is_live(&self, _: &Artifact) -> Result<bool> {
             self.step("is_live").map(|()| self.live)

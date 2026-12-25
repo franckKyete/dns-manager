@@ -6,9 +6,12 @@
 
 mod address;
 mod backoff;
+mod lanes;
 pub mod pipeline;
 mod reconciler;
+mod routes;
 mod scheduler;
 
 pub use address::{KernelNetwork, NetworkSource};
 pub use reconciler::{Reconciler, ReconcilerHandle, Setup};
+pub use routes::{LastRun, RouteState, RouteStatus, Routes};

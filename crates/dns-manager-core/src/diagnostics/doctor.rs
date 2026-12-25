@@ -444,7 +444,7 @@ fn is_pending(facts: &Facts) -> bool {
 
 fn is_unapplied(status: &StatusSnapshot) -> bool {
     let dns = &status.subsystems.dns;
-    !dns.failed() && !dns.is_at(status.daemon.revision)
+    !dns.failed() && !dns.is_current(status.daemon.revision)
 }
 
 // ---- checks ----
@@ -769,7 +769,7 @@ fn check_state(found: &mut Findings, status: &StatusSnapshot, paths: &Paths) {
             None => (String::new(), LOG.to_owned()),
         };
         // The error can be older than the revision.
-        let consequence = if dns.is_at(revision) {
+        let consequence = if dns.is_current(revision) {
             String::new()
         } else {
             format!("revision {revision} is not applied: ")
