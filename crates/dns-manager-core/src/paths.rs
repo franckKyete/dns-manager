@@ -15,6 +15,8 @@ pub struct Paths {
     pub lock_file: PathBuf,
     /// Managed Directory of the dnsmasq drop-in.
     pub dnsmasq_dir: PathBuf,
+    /// Managed Directory of the Caddy file.
+    pub caddy_dir: PathBuf,
     /// Files other services may read, such as the Root Certificate.
     pub public_dir: PathBuf,
     pub bootstrap_dir: PathBuf,
@@ -37,6 +39,7 @@ impl Paths {
             control_socket: runtime_dir.join("control.sock"),
             lock_file: runtime_dir.join("daemon.lock"),
             dnsmasq_dir: root.join("etc/dnsmasq.d/dns-manager"),
+            caddy_dir: root.join("etc/caddy/dns-manager"),
             public_dir: state_dir.join("public"),
             bootstrap_dir: state_dir.join("bootstrap"),
             state_dir,
@@ -69,6 +72,7 @@ mod tests {
         );
         assert_eq!(paths.lock_file, Path::new("/run/dns-manager/daemon.lock"));
         assert_eq!(paths.dnsmasq_dir, Path::new("/etc/dnsmasq.d/dns-manager"));
+        assert_eq!(paths.caddy_dir, Path::new("/etc/caddy/dns-manager"));
         assert_eq!(paths.public_dir, Path::new("/var/lib/dns-manager/public"));
         assert_eq!(
             paths.bootstrap_dir,
@@ -90,6 +94,7 @@ mod tests {
             &paths.control_socket,
             &paths.lock_file,
             &paths.dnsmasq_dir,
+            &paths.caddy_dir,
             &paths.public_dir,
             &paths.bootstrap_dir,
             &paths.host("/etc/dnsmasq.conf"),
