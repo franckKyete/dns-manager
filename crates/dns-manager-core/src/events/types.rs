@@ -13,6 +13,7 @@ use crate::error::DaemonError;
 #[serde(rename_all = "kebab-case")]
 pub enum SubsystemId {
     Dns,
+    Proxy,
 }
 
 impl SubsystemId {
@@ -20,6 +21,7 @@ impl SubsystemId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dns => "dns",
+            Self::Proxy => "proxy",
         }
     }
 }
@@ -63,6 +65,11 @@ pub enum Event {
         revision: u64,
     },
     ServiceRestarted {
+        subsystem: SubsystemId,
+        unit: String,
+    },
+    /// The service was told to read its configuration again, without a restart.
+    ServiceReloaded {
         subsystem: SubsystemId,
         unit: String,
     },
@@ -143,6 +150,17 @@ mod tests {
                     "type": "service-restarted",
                     "subsystem": "dns",
                     "unit": "dnsmasq.service",
+                }),
+            ),
+            (
+                Event::ServiceReloaded {
+                    subsystem: SubsystemId::Proxy,
+                    unit: "caddy.service".into(),
+                },
+                json!({
+                    "type": "service-reloaded",
+                    "subsystem": "proxy",
+                    "unit": "caddy.service",
                 }),
             ),
             (

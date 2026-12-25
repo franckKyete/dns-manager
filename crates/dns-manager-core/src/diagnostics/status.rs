@@ -105,16 +105,22 @@ pub enum ZoneDnsState {
 #[serde(default)]
 pub struct Subsystems {
     pub dns: SubsystemStatus,
+    pub proxy: SubsystemStatus,
 }
 
 impl Subsystems {
-    fn iter(&self) -> impl Iterator<Item = (SubsystemId, &SubsystemStatus)> {
-        [(SubsystemId::Dns, &self.dns)].into_iter()
+    /// The subsystems that are expected to apply something: DNS always, the others once it is
+    /// known what they are to apply.
+    fn expected(&self) -> impl Iterator<Item = (SubsystemId, &SubsystemStatus)> {
+        let proxy = self.proxy.input_revision.map(|_| &self.proxy);
+        let proxy = proxy.map(|proxy| (SubsystemId::Proxy, proxy));
+        [(SubsystemId::Dns, &self.dns)].into_iter().chain(proxy)
     }
 
     fn get_mut(&mut self, id: SubsystemId) -> &mut SubsystemStatus {
         match id {
             SubsystemId::Dns => &mut self.dns,
+            SubsystemId::Proxy => &mut self.proxy,
         }
     }
 }
@@ -124,6 +130,10 @@ impl Subsystems {
 pub struct SubsystemStatus {
     /// The last revision applied successfully. A failed apply does not change it.
     pub applied_revision: Option<u64>,
+    /// The revision at which what the subsystem renders from last changed. A change of anything
+    /// else does not run it, so `applied_revision` may stay behind the revision of the daemon.
+    /// `None` from an older daemon, and for a subsystem that does not run.
+    pub input_revision: Option<u64>,
     /// Hash of the Managed Artifacts of `applied_revision`.
     pub artifact_hash: Option<String>,
     /// `None` until the first apply finishes.
@@ -142,9 +152,12 @@ impl SubsystemStatus {
         )
     }
 
-    /// Whether `revision` is what was applied last.
-    pub(super) fn is_at(&self, revision: u64) -> bool {
-        self.applied_revision == Some(revision)
+    /// Whether the last change of its input is applied, with `desired` the revision of the
+    /// Desired State.
+    pub fn is_current(&self, desired: u64) -> bool {
+        let needed = self.input_revision.unwrap_or(desired);
+        self.applied_revision
+            .is_some_and(|applied| applied >= needed)
     }
 
     /// The unit state, if it is one in which the service does not serve.
@@ -346,6 +359,11 @@ impl StatusFacts {
         self.zones.sort();
     }
 
+    /// Records the revision at which what `subsystem` renders from last changed.
+    pub fn set_input_revision(&mut self, subsystem: SubsystemId, revision: u64) {
+        self.subsystems.get_mut(subsystem).input_revision = Some(revision);
+    }
+
     /// Records the selected Advertised Address.
     pub fn set_address(&mut self, facts: AddressFacts) {
         self.node.advertised_address = Some(facts.address);
@@ -417,7 +435,10 @@ impl StatusFacts {
 
     fn daemon_state(&self, warnings: &[Warning]) -> DaemonState {
         let up_to_date = self.node.advertised_address.is_some()
-            && self.subsystems.iter().all(|(_, s)| s.is_at(self.revision));
+            && self
+                .subsystems
+                .expected()
+                .all(|(_, s)| s.is_current(self.revision));
         if warnings.iter().any(|warning| warning.id.degrades()) {
             DaemonState::Degraded
         } else if up_to_date {
@@ -431,7 +452,7 @@ impl StatusFacts {
         let subsystem = &self.subsystems.dns;
         let dns = if subsystem.failed() || subsystem.inactive_unit_state().is_some() {
             ZoneDnsState::Failed
-        } else if subsystem.is_at(self.revision) {
+        } else if subsystem.is_current(self.revision) {
             ZoneDnsState::Applied
         } else {
             ZoneDnsState::Pending
@@ -454,7 +475,7 @@ impl StatusFacts {
         if let Some(notice) = &self.address_notice {
             add(WarningId::ConfiguredInterfaceUnusable, notice.clone());
         }
-        for (id, subsystem) in self.subsystems.iter() {
+        for (id, subsystem) in self.subsystems.expected() {
             if let Some(error) = &subsystem.last_error {
                 add(
                     WarningId::ApplyFailed,
@@ -467,8 +488,8 @@ impl StatusFacts {
                     format!("{id}: the service is {state}"),
                 );
             }
-            if !subsystem.is_at(self.revision) {
-                let desired = self.revision;
+            if !subsystem.is_current(self.revision) {
+                let desired = subsystem.input_revision.unwrap_or(self.revision);
                 let message = match subsystem.applied_revision {
                     Some(applied) => {
                         format!("{id}: applied revision {applied} is behind desired {desired}")
@@ -479,6 +500,15 @@ impl StatusFacts {
             }
         }
         warnings.sort_by_key(|warning| warning.id);
+        // There is one warning per id, also if both subsystems give a reason for it.
+        warnings.dedup_by(|next, first| {
+            let same = next.id == first.id;
+            if same {
+                first.message.push_str("; ");
+                first.message.push_str(&next.message);
+            }
+            same
+        });
         warnings
     }
 }
@@ -562,10 +592,19 @@ mod tests {
                 "subsystems": {
                     "dns": {
                         "applied_revision": 4,
+                        "input_revision": null,
                         "artifact_hash": "abc",
                         "last_result": "applied",
                         "last_error": null,
                         "unit_state": "active",
+                    },
+                    "proxy": {
+                        "applied_revision": null,
+                        "input_revision": null,
+                        "artifact_hash": null,
+                        "last_result": null,
+                        "last_error": null,
+                        "unit_state": null,
                     },
                 },
                 "routes": { "pending": 0, "healthy": 0, "unhealthy": 0, "failed": 0 },
@@ -748,6 +787,50 @@ mod tests {
         assert_eq!(snapshot.daemon, current.daemon);
         assert_eq!(snapshot.subsystems, Subsystems::default());
         assert_eq!(snapshot.routes, RouteCounts::default());
+    }
+
+    /// A CLI of Milestone 1 knows neither the proxy nor `input_revision`.
+    #[test]
+    fn an_older_cli_can_read_the_status() {
+        #[derive(Deserialize)]
+        struct Old {
+            subsystems: OldSubsystems,
+        }
+        #[derive(Deserialize)]
+        struct OldSubsystems {
+            dns: OldStatus,
+        }
+        #[derive(Deserialize)]
+        struct OldStatus {
+            applied_revision: Option<u64>,
+        }
+
+        let mut publisher = ready();
+        publisher.update(|facts| {
+            facts.set_input_revision(SubsystemId::Proxy, 4);
+            facts.record_failed(SubsystemId::Proxy, error(), false);
+        });
+        let json = serde_json::to_value(&*latest(&publisher)).unwrap();
+        let old: Old = serde_json::from_value(json).unwrap();
+        assert_eq!(old.subsystems.dns.applied_revision, Some(4));
+    }
+
+    #[test]
+    fn a_subsystem_is_current_once_its_own_last_change_is_applied() {
+        let mut publisher = ready();
+        publisher.update(|facts| {
+            facts.set_input_revision(DNS, 4);
+            facts.set_input_revision(SubsystemId::Proxy, 6);
+            facts.set_desired(6, [zone("a.test")]);
+        });
+        let snapshot = latest(&publisher);
+        assert_eq!(snapshot.daemon.state, DaemonState::Reconciling);
+        assert_eq!(snapshot.zones[0].dns, ZoneDnsState::Applied);
+        let messages: Vec<_> = snapshot.warnings.iter().map(|w| &w.message).collect();
+        assert_eq!(messages, ["proxy: revision 6 is not applied yet"]);
+
+        publisher.update(|facts| facts.record_applied(SubsystemId::Proxy, 6, "def"));
+        assert_eq!(latest(&publisher).daemon.state, DaemonState::Ready);
     }
 
     #[test]

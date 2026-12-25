@@ -1,5 +1,6 @@
 //! Applying the drop-in to a real dnsmasq, and rolling back. Needs no privileges.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
@@ -19,7 +20,9 @@ use dns_manager_core::error::{ErrorCode, Result};
 use dns_manager_core::events::{Delivery, Event, EventBus, EventStream};
 use dns_manager_core::net::NetworkSnapshot;
 use dns_manager_core::paths::Paths;
-use dns_manager_core::reconcile::pipeline::{self, Applied, DesiredState, Failure, Rollback};
+use dns_manager_core::reconcile::pipeline::{
+    self, Applied, DesiredState, Failure, Rollback, Subsystem,
+};
 use dns_manager_core::reconcile::{NetworkSource, Reconciler, Setup};
 use dns_manager_core::service::testing::timed_out;
 use dns_manager_core::service::traits::{UnitAction, UnitController, UnitState, UnitStateChange};
@@ -206,6 +209,7 @@ fn desired(zones: &[&str], address: Ipv4Addr) -> DesiredState {
             upstreams: Upstreams::Servers(Vec::new()),
             record_ttl: 30,
         },
+        routes: BTreeMap::new(),
     }
 }
 
@@ -560,4 +564,34 @@ async fn the_reconciler_keeps_dnsmasq_at_the_desired_state() {
 
     stop.send(()).unwrap();
     task.await.unwrap();
+}
+
+#[test]
+fn only_the_address_the_zones_and_the_dns_settings_are_input_of_dns() {
+    let host = Host::new();
+    let manager = host.manager(SyntaxCheck::new(TIMEOUT));
+    let before = desired(&["a.test"], OLD);
+    let route = serde_json::from_value(serde_json::json!({
+        "id": "00000000-0000-0000-0000-000000000000",
+        "owner_node": "00000000-0000-0000-0000-000000000000",
+        "owner": { "uid": 1000, "label": "default" },
+        "upstream": { "scheme": "http", "host": "localhost", "port": 3000 },
+        "options": {
+            "wildcard": false, "insecure_upstream_tls": false,
+            "host_header": null, "allow_remote_upstream": false
+        },
+        "pinned": false, "bindings": [], "revision": 1,
+        "created_at": "2026-12-23T15:00:00Z", "updated_at": "2026-12-23T15:00:00Z"
+    }))
+    .unwrap();
+    let mut with_route = before.clone();
+    with_route.routes.insert("x.a.test".parse().unwrap(), route);
+    assert!(!manager.input_changed(&before, &with_route));
+
+    let moved = desired(&["a.test"], Ipv4Addr::new(10, 0, 0, 9));
+    assert!(manager.input_changed(&before, &moved));
+    assert!(manager.input_changed(&before, &desired(&["b.test"], OLD)));
+    let mut other_ttl = before.clone();
+    other_ttl.dns.record_ttl = 60;
+    assert!(manager.input_changed(&before, &other_ttl));
 }

@@ -1,0 +1,251 @@
+//! What became of the stored Routes: a read model next to the status (ADR-0011).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use super::pipeline::LeftOut;
+use crate::domain::hostname::Hostname;
+use crate::domain::route::Route;
+use crate::error::DaemonError;
+
+/// The Routes at one moment.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Routes {
+    /// One entry for every stored Route.
+    pub routes: BTreeMap<Hostname, RouteStatus>,
+    /// The last run of the proxy that finished, since the daemon started. A removed Route has no
+    /// entry, so this is how to tell whether its removal is applied.
+    pub last_run: Option<LastRun>,
+}
+
+/// Whether the proxy serves a stored Route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteStatus {
+    /// The revision of the stored Route that this is about.
+    pub revision: u64,
+    /// The proxy serves the stored version. `false` also if it serves an older one.
+    pub applied: bool,
+    pub state: RouteState,
+    /// Set exactly when `state` is [`Failed`](RouteState::Failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DaemonError>,
+}
+
+/// Separate from [`RouteStatus::applied`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteState {
+    /// The health is not known.
+    Pending,
+    /// The Route was left out, or the last attempt to apply it failed.
+    Failed,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a run of the proxy ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRun {
+    /// The revision of the Desired State that the run was for.
+    pub revision: u64,
+    /// `None` if it succeeded, whether or not it left Routes out.
+    pub error: Option<DaemonError>,
+}
+
+/// Keeps the facts that [`Routes`] follows from. The Reconciler owns it.
+///
+/// A Route is compared as a whole, so a changed one is neither applied nor failed until a run has
+/// seen it.
+#[derive(Debug, Default)]
+pub(super) struct RouteBook {
+    stored: BTreeMap<Hostname, Route>,
+    /// The versions that the proxy serves. Not known after a restart of the daemon until a run
+    /// succeeds.
+    live: BTreeMap<Hostname, Route>,
+    /// The versions that could not be applied, and why.
+    failed: BTreeMap<Hostname, (Route, DaemonError)>,
+    last_run: Option<LastRun>,
+    sender: watch::Sender<Arc<Routes>>,
+}
+
+impl RouteBook {
+    pub(super) fn new(stored: &BTreeMap<Hostname, Route>) -> Self {
+        let mut book = Self::default();
+        book.set_desired(stored);
+        book
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Routes>> {
+        self.sender.subscribe()
+    }
+
+    pub(super) fn set_desired(&mut self, stored: &BTreeMap<Hostname, Route>) {
+        self.stored.clone_from(stored);
+        self.publish();
+    }
+
+    /// A run for `revision` succeeded: the proxy serves `routes` except for those `left_out`.
+    pub(super) fn applied(
+        &mut self,
+        revision: u64,
+        mut routes: BTreeMap<Hostname, Route>,
+        left_out: LeftOut,
+    ) {
+        self.failed.clear();
+        for (hostname, error) in left_out {
+            if let Some(route) = routes.remove(&hostname) {
+                self.failed.insert(hostname, (route, error));
+            }
+        }
+        self.live = routes;
+        self.finish_run(revision, None);
+    }
+
+    /// A run for `revision`, which was given `routes`, failed with `error`. The proxy serves what
+    /// it served before, unless it is `down`.
+    pub(super) fn failed(
+        &mut self,
+        revision: u64,
+        routes: BTreeMap<Hostname, Route>,
+        mut left_out: LeftOut,
+        error: &DaemonError,
+        down: bool,
+    ) {
+        if down {
+            self.live.clear();
+        }
+        self.failed.clear();
+        for (hostname, route) in routes {
+            let own = left_out.remove(&hostname);
+            // A version that is live did not have to be applied.
+            if own.is_none() && self.live.get(&hostname) == Some(&route) {
+                continue;
+            }
+            let error = own.unwrap_or_else(|| error.clone());
+            self.failed.insert(hostname, (route, error));
+        }
+        self.finish_run(revision, Some(error.clone()));
+    }
+
+    fn finish_run(&mut self, revision: u64, error: Option<DaemonError>) {
+        self.last_run = Some(LastRun { revision, error });
+        self.publish();
+    }
+
+    fn publish(&self) {
+        let status = |(hostname, route): (&Hostname, &Route)| {
+            let failed = self.failed.get(hostname);
+            let error = failed
+                .filter(|(tried, _)| tried == route)
+                .map(|(_, error)| error.clone());
+            let status = RouteStatus {
+                revision: route.revision,
+                applied: self.live.get(hostname) == Some(route),
+                state: if error.is_some() {
+                    RouteState::Failed
+                } else {
+                    RouteState::Pending
+                },
+                error,
+            };
+            (hostname.clone(), status)
+        };
+        let next = Routes {
+            routes: self.stored.iter().map(status).collect(),
+            last_run: self.last_run.clone(),
+        };
+        self.sender.send_if_modified(|current| {
+            let changed = **current != next;
+            if changed {
+                *current = Arc::new(next);
+            }
+            changed
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::error::ErrorCode;
+
+    fn name(name: &str) -> Hostname {
+        name.parse().unwrap()
+    }
+
+    fn routes(versions: &[(&str, u64)]) -> BTreeMap<Hostname, Route> {
+        let route = |revision| -> Route {
+            let value: Value = json!({
+                "id": "00000000-0000-0000-0000-000000000000",
+                "owner_node": "00000000-0000-0000-0000-000000000000",
+                "owner": { "uid": 1000, "label": "default" },
+                "upstream": { "scheme": "http", "host": "localhost", "port": 3000 },
+                "options": {
+                    "wildcard": false, "insecure_upstream_tls": false,
+                    "host_header": null, "allow_remote_upstream": false
+                },
+                "pinned": false, "bindings": [], "revision": revision,
+                "created_at": "2026-12-23T15:00:00Z", "updated_at": "2026-12-23T15:00:00Z"
+            });
+            serde_json::from_value(value).unwrap()
+        };
+        let versions = versions.iter();
+        versions.map(|(n, v)| (name(n), route(*v))).collect()
+    }
+
+    fn error(message: &str) -> DaemonError {
+        DaemonError::new(ErrorCode::ApplyFailed, message)
+    }
+
+    /// `applied` and the error message of one Route.
+    fn seen(book: &RouteBook, hostname: &str) -> (bool, Option<String>) {
+        let routes = book.subscribe().borrow().clone();
+        let status = &routes.routes[&name(hostname)];
+        assert_eq!(status.state == RouteState::Failed, status.error.is_some());
+        let message = status.error.as_ref().map(|e| e.message.clone());
+        (status.applied, message)
+    }
+
+    #[test]
+    fn a_changed_route_is_neither_applied_nor_failed_until_a_run() {
+        let stored = routes(&[("a.test", 1), ("b.test", 1)]);
+        let mut book = RouteBook::new(&stored);
+        assert_eq!(seen(&book, "a.test"), (false, None));
+        let left_out = [(name("b.test"), error("site-conflict"))].into();
+        book.applied(1, stored, left_out);
+        assert_eq!(seen(&book, "a.test"), (true, None));
+        assert_eq!(seen(&book, "b.test"), (false, Some("site-conflict".into())));
+
+        book.set_desired(&routes(&[("a.test", 2), ("b.test", 2)]));
+        assert_eq!(seen(&book, "a.test"), (false, None));
+        assert_eq!(seen(&book, "b.test"), (false, None));
+    }
+
+    #[test]
+    fn a_failed_run_fails_only_what_it_had_to_apply() {
+        let first = routes(&[("a.test", 1), ("b.test", 1)]);
+        let mut book = RouteBook::new(&first);
+        book.applied(1, first, LeftOut::new());
+
+        let second = routes(&[("a.test", 1), ("b.test", 2), ("c.test", 2)]);
+        book.set_desired(&second);
+        let left_out = [(name("c.test"), error("bad route"))].into();
+        book.failed(2, second.clone(), left_out, &error("reload"), false);
+        assert_eq!(seen(&book, "a.test"), (true, None));
+        assert_eq!(seen(&book, "b.test"), (false, Some("reload".into())));
+        assert_eq!(seen(&book, "c.test"), (false, Some("bad route".into())));
+        let last_run = book.subscribe().borrow().last_run.clone().unwrap();
+        assert_eq!(last_run.revision, 2);
+        assert_eq!(last_run.error, Some(error("reload")));
+
+        // A proxy that is down serves nothing.
+        book.failed(2, second, LeftOut::new(), &error("down"), true);
+        assert_eq!(seen(&book, "a.test"), (false, Some("down".into())));
+    }
+}
