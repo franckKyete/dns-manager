@@ -134,6 +134,14 @@ pub fn proof_version(contents: &str) -> Option<&str> {
     Some(respond.split_once('"')?.0)
 }
 
+/// The hostnames of the Routes in the Caddy file `contents`.
+pub fn route_names(contents: &str) -> impl Iterator<Item = Hostname> {
+    let comments = contents
+        .lines()
+        .filter_map(|line| line.strip_prefix("# Route "));
+    comments.filter_map(|name| name.parse().ok())
+}
+
 /// A Route that can be written to the file.
 struct Served {
     tls: TlsMode,

@@ -125,6 +125,13 @@ pub trait Subsystem: Send + Sync {
         None
     }
 
+    /// The hostnames that the files on disk tell the service to serve, live or last known good.
+    /// Read before the daemon changes them, so that it knows what may still be served. Empty for
+    /// a subsystem that serves no Routes.
+    fn served_on_disk(&self) -> BTreeSet<Hostname> {
+        BTreeSet::new()
+    }
+
     /// What the last [`render`](Self::render) found out about the user's own configuration.
     /// `None` for a service without such a configuration.
     fn caddyfile_notes(&self) -> Option<CaddyfileNotes> {

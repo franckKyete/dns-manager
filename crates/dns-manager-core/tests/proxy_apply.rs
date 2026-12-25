@@ -566,3 +566,17 @@ async fn a_host_without_caddy_and_routes_is_not_degraded() {
     );
     assert!(!paths.caddy_dir.exists());
 }
+
+/// After a restart of the daemon, the files are what tells which names Caddy may serve.
+#[tokio::test]
+async fn the_files_name_the_routes_caddy_may_serve() {
+    let host = Host::new();
+    assert!(host.proxy.served_on_disk().is_empty());
+    host.run(Some(3000)).await.unwrap();
+    let names = host.proxy.served_on_disk();
+    let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    let stored: Vec<_> = desired(Some(3000)).routes.into_keys().collect();
+    let stored: Vec<_> = stored.iter().map(ToString::to_string).collect();
+    assert_eq!(names, stored);
+    assert!(!names.is_empty());
+}

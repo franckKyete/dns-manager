@@ -1,6 +1,7 @@
 //! Command line grammar.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -21,6 +22,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Serve a hostname of a managed Zone from an Upstream
+    Register(RegisterArgs),
+    /// Remove a Route
+    Unregister(UnregisterArgs),
+    /// List the Routes
+    List(ListArgs),
+    /// Show one Route
+    Get(GetArgs),
     /// Show the state of the daemon, its zones, and its subsystems
     Status(OutputArgs),
     /// Check the host and the daemon, with a hint for each problem
@@ -39,6 +48,125 @@ pub enum Command {
     Teardown(ChangeArgs),
     /// Run the daemon in the foreground
     Daemon(DaemonArgs),
+}
+
+/// Options of commands that change something which then has to be applied.
+#[derive(Debug, Args)]
+pub struct WaitArgs {
+    /// Return as soon as the change is saved, without waiting for it to be applied
+    #[arg(long)]
+    pub no_wait: bool,
+    /// How long to wait for the change to be applied, for example `20s`: 10s unless given, and at
+    /// most 50s
+    #[arg(long, value_name = "DURATION", value_parser = wait_limit, conflicts_with = "no_wait")]
+    pub timeout: Option<Duration>,
+}
+
+fn wait_limit(text: &str) -> Result<Duration, String> {
+    let limit = humantime::parse_duration(text).map_err(|error| error.to_string())?;
+    if limit > crate::api::MAX_WAIT {
+        return Err(format!(
+            "at most {} s can be waited",
+            crate::api::MAX_WAIT.as_secs()
+        ));
+    }
+    Ok(limit)
+}
+
+#[derive(Debug, Args)]
+#[command(
+    group(clap::ArgGroup::new("destination").required(true).args(["upstream", "port"])),
+    after_help = "Registering again as the same user with the same label updates the Route.\n\n\
+                  Each `register` waits for Caddy to reload, and reloads are at least a second \
+                  apart. A script that registers many Routes in a loop is much faster with \
+                  `--no-wait`: the Routes then share one reload, and `dns-manager list` shows \
+                  when they are applied. The daemon takes 16 connections of one user at a \
+                  time, so do not run more than that side by side."
+)]
+pub struct RegisterArgs {
+    /// Name in a managed Zone
+    pub hostname: String,
+    /// Where to send the requests, for example `http://localhost:3005`
+    #[arg(long, value_name = "URL")]
+    pub upstream: Option<String>,
+    /// Short for `--upstream http://localhost:<PORT>`
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+    /// Owner label, which keeps scripts of one user from overwriting each other [default: default]
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+    /// Also serve every name below the hostname
+    #[arg(long)]
+    pub wildcard: bool,
+    /// The `Host` header sent to the Upstream, instead of the name that was asked for
+    #[arg(long, value_name = "HOST")]
+    pub host_header: Option<String>,
+    /// Accept any certificate from an HTTPS Upstream
+    #[arg(long)]
+    pub insecure_upstream_tls: bool,
+    /// Allow an Upstream on another machine (administrators only)
+    #[arg(long)]
+    pub allow_remote: bool,
+    /// Take the hostname from another Owner
+    #[arg(long = "override")]
+    pub override_owner: bool,
+    #[command(flatten)]
+    pub wait: WaitArgs,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub bindings: BindingArgs,
+}
+
+/// Known, so that nobody believes a Route expires when it does not (ADR-0012). The daemon refuses
+/// them.
+#[derive(Debug, Args)]
+pub struct BindingArgs {
+    #[arg(long, hide = true, value_name = "DURATION")]
+    pub lease: Option<String>,
+    #[arg(long, hide = true, value_name = "PID", num_args = 0..=1)]
+    pub bind_pid: Option<Option<u32>>,
+    #[arg(long, hide = true, value_name = "PATH")]
+    pub bind_path: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub pin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UnregisterArgs {
+    /// Name of the Route
+    pub hostname: String,
+    #[command(flatten)]
+    pub wait: WaitArgs,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Only the Routes of this Zone
+    #[arg(long)]
+    pub zone: Option<String>,
+    /// Only the Routes in this state
+    #[arg(long, value_parser = ["pending", "healthy", "unhealthy", "failed"])]
+    pub state: Option<String>,
+    /// Only the Routes of this Owner, by uid or label
+    #[arg(long, value_name = "UID|LABEL")]
+    pub owner: Option<String>,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GetArgs {
+    /// Name of the Route
+    pub hostname: String,
+    /// Print the result as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Options of commands that print a result.

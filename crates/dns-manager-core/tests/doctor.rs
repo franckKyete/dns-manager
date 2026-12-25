@@ -181,7 +181,7 @@ impl Host {
             .collect();
         self.routes.send_replace(Arc::new(Routes {
             routes,
-            last_run: None,
+            ..Routes::default()
         }));
     }
 
