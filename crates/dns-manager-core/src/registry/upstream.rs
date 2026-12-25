@@ -1,0 +1,207 @@
+//! Which Upstreams a Route may have (ADR-0012). The rules hold at registration, and again when
+//! the Route is rendered, because the state file could have been edited by hand.
+
+use std::net::{IpAddr, Ipv6Addr};
+
+use crate::domain::upstream::Upstream;
+use crate::error::{DaemonError, ErrorCode, Result};
+
+/// The ports on which Caddy itself answers.
+const CADDY_PORTS: [u16; 2] = [80, 443];
+
+/// What an Upstream host is, going by its text alone. Names are never looked up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// `localhost` or a loopback address.
+    Loopback,
+    Private,
+    /// Any other name or address.
+    Remote,
+    /// The unspecified address, or a multicast one.
+    NoHost,
+}
+
+/// Fails unless a Route may send to `upstream`.
+///
+/// `allow_remote` is the grant of an admin that the Route holds, and `advertised_address` the one
+/// of this host.
+pub fn check(
+    upstream: &Upstream,
+    host_header: Option<&str>,
+    allow_remote: bool,
+    advertised_address: Option<IpAddr>,
+) -> Result<()> {
+    let address = address_of(&upstream.host);
+    let reach = reach(&upstream.host, address);
+    if reach == Reach::NoHost {
+        return Err(forbidden(
+            "the unspecified and multicast addresses are no Upstream",
+        ));
+    }
+    let this_host = reach == Reach::Loopback
+        || address.is_some() && address == advertised_address.map(|own| own.to_canonical());
+    if this_host && CADDY_PORTS.contains(&upstream.port) && host_header.is_none() {
+        let message = format!(
+            "port {} on this host is Caddy itself, so the request would come straight back",
+            upstream.port
+        );
+        return Err(forbidden(message)
+            .with_hint("use the port of your app, or set `--host-header` to another site"));
+    }
+    if reach == Reach::Remote && !allow_remote {
+        return Err(
+            forbidden("only loopback and private addresses are allowed as Upstream").with_hint(
+                "an administrator can register the Route with `--allow-remote`, for example \
+                     with sudo",
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn forbidden(message: impl Into<String>) -> DaemonError {
+    DaemonError::new(ErrorCode::UpstreamForbidden, message)
+}
+
+/// The address that `host` spells, if it spells one. An IPv4-mapped IPv6 address counts as the
+/// IPv4 one it reaches, and brackets are those of a URL.
+fn address_of(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .filter(|host| host.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or(host);
+    bare.parse::<IpAddr>()
+        .ok()
+        .map(|address| address.to_canonical())
+}
+
+fn reach(host: &str, address: Option<IpAddr>) -> Reach {
+    let Some(address) = address else {
+        return if host.eq_ignore_ascii_case("localhost") {
+            Reach::Loopback
+        } else {
+            Reach::Remote
+        };
+    };
+    if address.is_unspecified() || address.is_multicast() {
+        return Reach::NoHost;
+    }
+    if address.is_loopback() {
+        return Reach::Loopback;
+    }
+    let private = match address {
+        IpAddr::V4(address) => address.is_private(),
+        IpAddr::V6(address) => address.is_unique_local(),
+    };
+    if private {
+        Reach::Private
+    } else {
+        Reach::Remote
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Map;
+
+    use super::*;
+    use crate::domain::upstream::Scheme;
+
+    const OWN: &str = "192.168.1.20";
+
+    fn checked(host: &str, port: u16, host_header: Option<&str>, allow_remote: bool) -> bool {
+        let upstream = Upstream {
+            scheme: Scheme::Http,
+            host: host.into(),
+            port,
+            extra: Map::new(),
+        };
+        let own = Some(OWN.parse().unwrap());
+        match check(&upstream, host_header, allow_remote, own) {
+            Ok(()) => true,
+            Err(error) => {
+                assert_eq!(error.code, ErrorCode::UpstreamForbidden, "{host}:{port}");
+                false
+            }
+        }
+    }
+
+    /// The rows of the table in the implementation plan, §6.3: for a Route without and with the
+    /// grant of an admin.
+    #[test]
+    fn every_row_of_the_table_holds() {
+        let rows: [(&[&str], bool, bool); 4] = [
+            (
+                &[
+                    "localhost",
+                    "LocalHost",
+                    "127.0.0.1",
+                    "127.255.255.254",
+                    "::1",
+                    "[::1]",
+                    "::ffff:127.0.0.1",
+                ],
+                true,
+                true,
+            ),
+            (
+                &[
+                    "10.0.0.1",
+                    "10.255.255.255",
+                    "172.16.0.1",
+                    "172.31.255.255",
+                    "192.168.1.9",
+                    "fc00::1",
+                    "fdff::1",
+                ],
+                true,
+                true,
+            ),
+            (
+                &[
+                    "8.8.8.8",
+                    "172.32.0.1",
+                    "100.64.0.1",
+                    "169.254.1.1",
+                    "2001:db8::1",
+                    "fe80::1",
+                    "example.com",
+                    "db",
+                    "api.localhost",
+                    "localhost.example.com",
+                ],
+                false,
+                true,
+            ),
+            (
+                &["0.0.0.0", "::", "224.0.0.1", "ff02::1", "::ffff:0.0.0.0"],
+                false,
+                false,
+            ),
+        ];
+        for (hosts, normal, granted) in rows {
+            for host in hosts {
+                assert_eq!(checked(host, 3000, None, false), normal, "{host}");
+                assert_eq!(checked(host, 3000, None, true), granted, "{host}");
+            }
+        }
+    }
+
+    #[test]
+    fn port_80_and_443_of_this_host_need_a_host_header() {
+        for host in ["localhost", "127.0.0.2", "::1", OWN] {
+            for port in [80, 443] {
+                assert!(!checked(host, port, None, false), "{host}:{port}");
+                assert!(!checked(host, port, None, true), "{host}:{port}");
+                assert!(
+                    checked(host, port, Some("other.test"), false),
+                    "{host}:{port}"
+                );
+            }
+            assert!(checked(host, 8080, None, false), "{host}");
+        }
+        assert!(checked("192.168.1.21", 443, None, false));
+        assert!(checked("example.com", 443, None, true));
+    }
+}

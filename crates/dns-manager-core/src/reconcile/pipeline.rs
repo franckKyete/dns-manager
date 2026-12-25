@@ -14,6 +14,7 @@ use crate::domain::route::Route;
 use crate::domain::zone::TlsMode;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::SubsystemId;
+use crate::registry::UserSites;
 
 /// The minimum interval of a service that is reloaded. systemd limits how often a unit may start,
 /// which does not count reloads (ADR-0011).
@@ -89,6 +90,12 @@ pub trait Subsystem: Send + Sync {
 
     /// The least time from a run that changed something, or failed, to the next run.
     fn min_interval(&self, network: &NetworkConfig) -> Duration;
+
+    /// The names that the user's own configuration of the service serves, as last seen. A new
+    /// Route must not take one of them.
+    fn user_sites(&self) -> UserSites {
+        UserSites::default()
+    }
 
     /// Equal states give equal artifacts.
     async fn render(&self, desired: &DesiredState) -> Result<Rendered>;
