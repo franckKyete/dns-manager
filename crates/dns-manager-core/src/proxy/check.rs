@@ -194,7 +194,7 @@ impl RouteCheck {
             .collect();
         let all: String = pages
             .iter()
-            .map(|(zone, tls, names)| page_site(zone, *tls, names))
+            .map(|(zone, tls, names)| page_site(zone, *tls, names, sites))
             .collect();
         let mut refused = BTreeSet::new();
         match self.adapt_copy(caddyfile, Some(&all)).await {
@@ -204,7 +204,7 @@ impl RouteCheck {
         }
         for (zone, tls, names) in pages {
             for name in names {
-                let alone = page_site(zone, tls, std::slice::from_ref(&name));
+                let alone = page_site(zone, tls, std::slice::from_ref(&name), sites);
                 match self.adapt_copy(caddyfile, Some(&alone)).await {
                     Ok(_) => {}
                     Err(AdaptError::Failed(error)) => return Err(error),

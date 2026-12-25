@@ -78,7 +78,7 @@ pub(super) fn render_without(
         match Served::new(hostname, route, desired).and_then(|served| served.beside(hostname, user))
         {
             Ok(served) => {
-                blocks.insert(hostname.clone(), served.block(hostname));
+                blocks.insert(hostname.clone(), served.block(hostname, user));
             }
             Err(error) => {
                 left_out.insert(hostname.clone(), error);
@@ -103,7 +103,7 @@ pub(super) fn render_without(
         }
         let left_to_others =
             |address: &String| user.serves(address, *tls) || refused.contains(address);
-        if let Some(block) = zone_block(zone, *tls, route, &desired.zones, left_to_others) {
+        if let Some(block) = zone_block(zone, *tls, route, &desired.zones, user, left_to_others) {
             sites.insert((zone, true), block);
         }
     }
@@ -242,7 +242,7 @@ impl Served {
         }
     }
 
-    fn block(&self, hostname: &Hostname) -> String {
+    fn block(&self, hostname: &Hostname, user: &UserSites) -> String {
         let mut addresses = vec![hostname.to_string()];
         if self.wildcard {
             addresses.push(format!("*.{hostname}"));
@@ -294,7 +294,7 @@ impl Served {
              \t}}\n\
              }}\n",
             site_address(&addresses, self.tls),
-            tls_line(self.tls),
+            tls_lines(self.tls, &addresses, user),
         )
     }
 }
@@ -307,6 +307,7 @@ fn zone_block(
     tls: TlsMode,
     route: Option<&Route>,
     zones: &BTreeMap<Hostname, TlsMode>,
+    user: &UserSites,
     left_to_others: impl Fn(&String) -> bool,
 ) -> Option<String> {
     // Caddy would refuse the whole file.
@@ -324,7 +325,7 @@ fn zone_block(
         addresses.push(format!("*.{zone}"));
     }
     addresses.retain(|address| !left_to_others(address));
-    (!addresses.is_empty()).then(|| page_site(zone, tls, &addresses))
+    (!addresses.is_empty()).then(|| page_site(zone, tls, &addresses, user))
 }
 
 /// The Reserved Hosts of `zone` that its page can stand in for. One that is a Zone itself has that
@@ -352,7 +353,12 @@ pub(super) fn page_addresses(zone: &Hostname, zones: &BTreeMap<Hostname, TlsMode
 }
 
 /// The site of the "no such route" page of `zone` under `addresses`, which must not be empty.
-pub(super) fn page_site(zone: &Hostname, tls: TlsMode, addresses: &[String]) -> String {
+pub(super) fn page_site(
+    zone: &Hostname,
+    tls: TlsMode,
+    addresses: &[String],
+    user: &UserSites,
+) -> String {
     format!(
         "# Zone {zone}\n\
          {} {{\n\
@@ -362,7 +368,7 @@ pub(super) fn page_site(zone: &Hostname, tls: TlsMode, addresses: &[String]) -> 
          \trespond \"{NO_ROUTE_PAGE}\" 404\n\
          }}\n",
         site_address(addresses, tls),
-        tls_line(tls),
+        tls_lines(tls, addresses, user),
     )
 }
 
@@ -375,8 +381,11 @@ fn site_address(names: &[String], tls: TlsMode) -> String {
     addresses.join(", ")
 }
 
-fn tls_line(tls: TlsMode) -> &'static str {
+/// The `tls` directives of a site with these addresses.
+fn tls_lines(tls: TlsMode, addresses: &[String], user: &UserSites) -> &'static str {
+    let covered = || addresses.iter().any(|name| user.covers_certificate(name));
     match tls {
+        TlsMode::Internal if covered() => "\ttls internal\n\ttls force_automate\n",
         TlsMode::Internal => "\ttls internal\n",
         TlsMode::HttpOnly => "",
     }

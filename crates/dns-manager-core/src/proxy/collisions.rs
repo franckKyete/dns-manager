@@ -79,6 +79,21 @@ impl UserSites {
         self.hosts.contains(&(name.to_owned(), port))
     }
 
+    /// Whether a wildcard site of the user covers `name` with a certificate. Caddy then gets none
+    /// for that name itself, so a site of the Caddy file has to ask for its own (`tls
+    /// force_automate`). Without that, the name would depend on the user's certificate, which a
+    /// public authority does not give for a name such as `*.myapp.test`.
+    pub fn covers_certificate(&self, name: &str) -> bool {
+        let Some((_, parent)) = name.split_once('.') else {
+            return false;
+        };
+        let wildcard = format!("*.{parent}");
+        // On every port but that of plain HTTP, a site has a certificate.
+        self.hosts
+            .iter()
+            .any(|(host, port)| *host == wildcard && *port != self.http_port)
+    }
+
     /// The `site-conflict` of a Route, if one of its addresses is taken. A user's `*.<zone>` site
     /// is no conflict for an exact Route below it.
     pub fn conflict(
@@ -200,6 +215,22 @@ mod tests {
         assert_eq!(conflict("c.test", false), None);
         assert_eq!(conflict("c.test", true), Some(ErrorCode::SiteConflict));
         assert_eq!(conflict("x.c.test", false), None);
+    }
+
+    #[test]
+    fn a_wildcard_site_covers_one_label_with_its_certificate() {
+        let sites: UserSites = [("*.a.test", 443), ("*.b.test", 80), ("*.c.test", 8443)]
+            .into_iter()
+            .collect();
+        for (name, covered) in [
+            ("x.a.test", true),
+            ("x.c.test", true),
+            ("a.test", false),
+            ("y.x.a.test", false),
+            ("x.b.test", false),
+        ] {
+            assert_eq!(sites.covers_certificate(name), covered, "{name}");
+        }
     }
 
     #[test]

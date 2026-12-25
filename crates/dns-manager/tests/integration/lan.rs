@@ -2,7 +2,7 @@
 //!
 //! A veth pair rather than a dummy interface, because a dummy has no other end for the device.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Write;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::AsFd;
@@ -55,6 +55,7 @@ impl Lan {
         ] {
             ip(&format!("netns exec device ip {command}"));
         }
+        resolve_names();
         Self(())
     }
 
@@ -139,6 +140,18 @@ fn exchange(
             .collect(),
         records: answer.answers.len(),
     })
+}
+
+/// Has programs of both machines ask dnsmasq. The device gets its own file from `ip netns exec`.
+fn resolve_names() {
+    fs::write("/etc/resolv.conf", "nameserver 127.0.0.1\n").unwrap();
+    let device = "/etc/netns/device";
+    fs::create_dir_all(device).unwrap();
+    fs::write(
+        format!("{device}/resolv.conf"),
+        format!("nameserver {HOST}\n"),
+    )
+    .unwrap();
 }
 
 /// Runs `ip` commands in one process, one per line, so that little time passes between them.

@@ -10,7 +10,7 @@ use hickory_resolver::proto::rr::RecordType;
 use crate::host::{DNSMASQ_CONF, Files, Host, SOCKET, STATE, User, ZONE, files_below, text};
 use crate::lan::{HOST, Machine};
 use crate::sandbox::isolated;
-use crate::systemd::{DAEMON, DNSMASQ, Job};
+use crate::systemd::{CADDY, DAEMON, DNSMASQ, Job};
 
 const DROP_IN_PARENT: &str = "/etc/dnsmasq.d";
 
@@ -49,6 +49,7 @@ fn round_trip(host: &Host) {
     let etc = files_below("/etc");
     let var = files_below("/var/lib");
     let dnsmasq = host.systemd.state(DNSMASQ);
+    let caddy = host.systemd.state(CADDY);
 
     let output = host.cli(User::Root, &["bootstrap", "--dry-run"]);
     let shown = text(&output);
@@ -68,6 +69,11 @@ fn round_trip(host: &Host) {
     assert!(output.status.success(), "[teardown] {}", text(&output));
     assert_same("/etc after teardown", &etc, &files_below("/etc"));
     assert_eq!(
+        host.systemd.state(CADDY),
+        caddy,
+        "[teardown: {CADDY}] not in its earlier state"
+    );
+    assert_eq!(
         host.systemd.state(DNSMASQ),
         dnsmasq,
         "[teardown: {DNSMASQ}] not in its earlier state"
@@ -80,7 +86,7 @@ fn round_trip(host: &Host) {
     assert!(!fs::exists(record).unwrap(), "[teardown: {record}]");
 }
 
-fn assert_same(what: &str, before: &Files, after: &Files) {
+pub fn assert_same(what: &str, before: &Files, after: &Files) {
     let paths = before.keys().chain(after.keys());
     let different: Vec<_> = paths
         .filter(|path| before.get(*path) != after.get(*path))
