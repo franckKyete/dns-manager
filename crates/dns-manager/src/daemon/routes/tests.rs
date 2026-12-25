@@ -11,6 +11,7 @@ use dns_manager_core::config::{self, NetworkConfig};
 use dns_manager_core::diagnostics::doctor::Doctor;
 use dns_manager_core::dns::verify::Verifier;
 use dns_manager_core::domain::hostname::Hostname;
+use dns_manager_core::domain::zone::zone_of;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::{EventBus, SubsystemId};
 use dns_manager_core::net::NetworkSnapshot;
@@ -87,11 +88,20 @@ impl Subsystem for Proxy {
             .filter(|zone| zone.as_str() != "a.test");
         let mut contents: String = zones.map(|zone| format!("{zone}\n")).collect();
         if self.id == SubsystemId::Proxy {
-            for (name, route) in &desired.routes {
+            let managed = desired.routes.iter();
+            let managed = managed.filter(|(name, _)| zone_of(name, &desired.zones).is_some());
+            for (name, route) in managed {
                 contents.push_str(&format!("{name} {}\n", route.upstream.port));
             }
         }
-        Ok(Artifact::new(contents).into())
+        let mut rendered = Rendered::from(Artifact::new(contents));
+        for name in desired.routes.keys() {
+            if self.id == SubsystemId::Proxy && zone_of(name, &desired.zones).is_none() {
+                let error = DaemonError::new(ErrorCode::ZoneNotManaged, "in no managed Zone");
+                rendered.left_out.insert(name.clone(), error);
+            }
+        }
+        Ok(rendered)
     }
     async fn is_proven(&self) -> Result<bool> {
         Ok(true)
@@ -600,6 +610,9 @@ async fn zones_are_added_and_removed_and_their_routes_come_back() {
     let route = get(&daemon, "/v1/routes/api.b.test").await.unwrap();
     assert_eq!(route["zone"], Value::Null);
     assert_eq!(route["upstream"]["port"], 1000);
+    assert_eq!(route["state"], "failed");
+    assert_eq!(route["error"]["code"], "zone-not-managed");
+    assert_eq!(served(&daemon), "");
     let unknown = remove_zone(&daemon, "b.test", WaitParams::default()).await;
     assert_eq!(unknown.unwrap()["removed"], false);
 

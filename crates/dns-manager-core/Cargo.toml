@@ -19,6 +19,7 @@ http-body-util = "0.1.5"
 humantime-serde = "1.1.1"
 hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
+idna = "1.1.0"
 netlink-packet-route = "0.34.0"
 rtnetlink = "0.24.0"
 rustix = { version = "1.1.7", features = ["fs", "process"] }

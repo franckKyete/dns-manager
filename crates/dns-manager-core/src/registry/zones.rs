@@ -5,7 +5,7 @@ use serde_json::Map;
 
 use super::{Context, Outcome};
 use crate::config::MAX_ZONE_NAME;
-use crate::domain::hostname::Hostname;
+use crate::domain::hostname::{Hostname, HostnameError};
 use crate::domain::zone::{TlsMode, is_reserved, managed_zones};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::proxy::render::PROOF_HOST;
@@ -30,14 +30,17 @@ pub(super) fn add(
         let message = format!("a Zone name has at most {MAX_ZONE_NAME} characters");
         return Err(DaemonError::new(ErrorCode::InvalidHostname, message));
     }
+    name.check_idna().map_err(invalid_name)?;
+    let existing = state.zones.get(&name);
     let zones = managed_zones(&context.config.zones, &state.zones);
-    // The daemon's own names cannot become a Zone of anybody's.
-    if name.as_str() == PROOF_HOST || is_reserved(&name, &zones) {
+    // The daemon's own names cannot become a Zone of anybody's. One that was added before its
+    // name became a Reserved Host stays as it is.
+    let taken = existing.is_none() && is_reserved(&name, &zones);
+    if name.as_str() == PROOF_HOST || taken {
         let message = format!("`{name}` is reserved for dns-manager");
         return Err(DaemonError::new(ErrorCode::NameReserved, message));
     }
 
-    let existing = state.zones.get(&name);
     if existing.is_some_and(|zone| zone.tls == tls) {
         return Ok(unchanged(name));
     }
@@ -83,11 +86,13 @@ fn admin_name(context: &Context<'_>, name: &str) -> Result<Hostname> {
         let message = "only an administrator may add or remove a Zone";
         return Err(DaemonError::new(ErrorCode::Forbidden, message).with_hint("run it with sudo"));
     }
-    name.parse().map_err(|reason| {
-        // The name is not repeated: it may hold anything.
-        let message = format!("invalid Zone name: {reason}");
-        DaemonError::new(ErrorCode::InvalidHostname, message)
-    })
+    name.parse().map_err(invalid_name)
+}
+
+/// The name is not repeated: it may hold anything.
+fn invalid_name(reason: HostnameError) -> DaemonError {
+    let message = format!("invalid Zone name: {reason}");
+    DaemonError::new(ErrorCode::InvalidHostname, message)
 }
 
 fn edit_the_file(message: String) -> DaemonError {

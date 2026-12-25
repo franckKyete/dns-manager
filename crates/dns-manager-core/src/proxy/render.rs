@@ -161,6 +161,15 @@ impl Served {
                 format!("{hostname} is the name of the proof page"),
             ));
         }
+        // A state that was edited, or written before this rule, can hold such a name, and one
+        // would keep Caddy from loading the whole file.
+        hostname.check_idna().map_err(|reason| {
+            DaemonError::new(
+                ErrorCode::InvalidHostname,
+                format!("{hostname} is not served: {reason}"),
+            )
+            .with_hint("unregister the Route")
+        })?;
         let (_, tls) = zone_of(hostname, &desired.zones).ok_or_else(|| {
             DaemonError::new(
                 ErrorCode::ZoneNotManaged,
@@ -300,6 +309,10 @@ fn zone_block(
     zones: &BTreeMap<Hostname, TlsMode>,
     left_to_others: impl Fn(&String) -> bool,
 ) -> Option<String> {
+    // Caddy would refuse the whole file.
+    if zone.check_idna().is_err() {
+        return None;
+    }
     let mut addresses = Vec::new();
     if route.is_none() && zone.as_str() != PROOF_HOST {
         addresses.push(zone.to_string());
@@ -328,6 +341,9 @@ fn reserved_names(
 
 /// Every name that the page of `zone` can have, whatever the Routes are.
 pub(super) fn page_addresses(zone: &Hostname, zones: &BTreeMap<Hostname, TlsMode>) -> Vec<String> {
+    if zone.check_idna().is_err() {
+        return Vec::new();
+    }
     let own = (zone.as_str() != PROOF_HOST).then(|| zone.to_string());
     own.into_iter()
         .chain([format!("*.{zone}")])

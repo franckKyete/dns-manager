@@ -909,3 +909,29 @@ fn a_zone_may_make_a_stored_route_a_reserved_host() {
     assert_eq!(error.unwrap_err().code, ErrorCode::NameReserved);
     assert!(registry.unregister(ALICE, "ca.b.a.test").unwrap());
 }
+
+#[test]
+fn a_name_that_caddy_cannot_load_is_refused() {
+    let mut registry = Registry::new();
+    for name in ["xn--zzzzzzzz.a.test", "api.xn--zzzzzzzz.a.test"] {
+        let error = registry.register(ALICE, &registration(name));
+        assert_eq!(
+            error.unwrap_err().code,
+            ErrorCode::InvalidHostname,
+            "{name}"
+        );
+    }
+    let error = add_zone(&mut registry, "xn--zzzzzzzz.test", TlsMode::Internal);
+    assert_eq!(error.unwrap_err().code, ErrorCode::InvalidHostname);
+    assert!(add_zone(&mut registry, "xn--mnchen-3ya.test", TlsMode::Internal).unwrap());
+    assert!(registry.state.routes.is_empty());
+}
+
+#[test]
+fn an_added_zone_stays_addable_after_its_name_became_a_reserved_host() {
+    let mut registry = Registry::new();
+    assert!(add_zone(&mut registry, "ca.new.test", TlsMode::Internal).unwrap());
+    assert!(add_zone(&mut registry, "new.test", TlsMode::Internal).unwrap());
+    assert!(!add_zone(&mut registry, "ca.new.test", TlsMode::Internal).unwrap());
+    assert!(add_zone(&mut registry, "ca.new.test", TlsMode::HttpOnly).unwrap());
+}

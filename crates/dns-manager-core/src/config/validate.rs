@@ -180,6 +180,9 @@ fn validate_zones(zones: &[ZoneConfig], problems: &mut Vec<Problem>) {
                 format!("must be at most {MAX_ZONE_NAME} characters"),
             ));
         }
+        if let Err(reason) = zone.name.check_idna() {
+            problems.push(Problem::new(format!("zones[{index}].name"), reason));
+        }
         if !seen.insert(&zone.name) {
             problems.push(Problem::new(
                 format!("zones[{index}].name"),
