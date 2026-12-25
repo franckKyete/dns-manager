@@ -31,6 +31,17 @@ pub fn managed_zones(
     stored.chain(configured).collect()
 }
 
+/// Hosts that the daemon owns in every Zone (ADR-0008).
+pub const RESERVED_LABELS: [&str; 2] = ["ca", "status"];
+
+/// Whether `hostname` is a Reserved Host of one of the Zones.
+pub fn is_reserved(hostname: &Hostname, zones: &BTreeMap<Hostname, TlsMode>) -> bool {
+    let Some((first, rest)) = hostname.as_str().split_once('.') else {
+        return false;
+    };
+    RESERVED_LABELS.contains(&first) && zones.keys().any(|zone| zone.as_str() == rest)
+}
+
 /// The Zone that `hostname` is in: the longest one that is the name itself or ends it (ADR-0008).
 pub fn zone_of<'a>(
     hostname: &Hostname,

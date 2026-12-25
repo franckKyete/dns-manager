@@ -22,7 +22,8 @@ pub(super) struct Mutation {
 pub struct Mutated {
     /// Of the Desired State after the request.
     pub revision: u64,
-    /// `false` if the request asked for what is already so. Nothing was saved then.
+    /// `false` if the request asked for what is already so. Nothing is saved then, unless an
+    /// earlier save had failed.
     pub changed: bool,
     pub hostname: Hostname,
     /// The stored Route. `None` after it was unregistered.
@@ -78,6 +79,10 @@ impl Reconciler {
         let changed = outcome.state.is_some();
         if let Some(state) = outcome.state {
             self.change(state).await?;
+        } else if self.unsaved {
+            // Nothing is acknowledged before it is saved, and the file may be behind.
+            self.accept(self.state.clone()).await?;
+            self.publish_desired();
         }
         Ok(Mutated {
             revision: self.state.revision,

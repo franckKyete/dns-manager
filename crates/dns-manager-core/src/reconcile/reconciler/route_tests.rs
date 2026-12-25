@@ -533,3 +533,33 @@ async fn a_name_that_a_subsystem_sees_in_the_users_configuration_is_refused() {
     assert_eq!(error.code, ErrorCode::SiteConflict);
     assert!(daemon.stored().routes.is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_request_is_acknowledged_only_once_the_state_is_saved() {
+    let mut daemon = Daemon::start().await;
+    let first = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    daemon.run_for(2000).await;
+    // As after a save that failed.
+    daemon.reconciler.unsaved = true;
+    let working = daemon.reconciler.store.clone();
+    daemon.reconciler.store = Arc::new(|_| {
+        Err(StateError::Io {
+            action: "write",
+            path: "/s".into(),
+            source: std::io::Error::other("no space"),
+        })
+    });
+    let error = daemon
+        .mutate(register("api.a.test", 3000))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+
+    daemon.reconciler.store = working;
+    let again = daemon.mutate(register("api.a.test", 3000)).await.unwrap();
+    assert!(!again.changed);
+    assert!(again.revision > first.revision);
+    assert_eq!(again.route, first.route);
+    assert_eq!(daemon.stored().revision, again.revision);
+    assert!(!daemon.reconciler.unsaved);
+}

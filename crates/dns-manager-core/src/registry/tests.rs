@@ -370,6 +370,21 @@ fn the_same_owner_updates_its_route() {
 }
 
 #[test]
+fn an_update_keeps_what_a_later_version_stored() {
+    let mut registry = Registry::new();
+    registry
+        .register(ALICE, &registration("api.a.test"))
+        .unwrap();
+    let route = registry.state.routes.values_mut().next().unwrap();
+    route.upstream.extra.insert("note".into(), 1.into());
+    let elsewhere = Registration::new("api.a.test", upstream("localhost", 3001));
+    assert_eq!(registry.register(ALICE, &elsewhere), Ok(true));
+    let upstream = &registry.route("api.a.test").upstream;
+    assert_eq!(upstream.port, 3001);
+    assert_eq!(upstream.extra["note"], 1);
+}
+
+#[test]
 fn only_an_admin_grants_a_remote_upstream() {
     let mut registry = Registry::new();
     assert_eq!(

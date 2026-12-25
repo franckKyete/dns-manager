@@ -2,16 +2,15 @@
 
 use serde_json::Map;
 
-use super::{Context, DEFAULT_LABEL, Outcome, Registration, upstream};
+use super::upstream::{self, Site};
+use super::{Context, DEFAULT_LABEL, Outcome, Registration};
 use crate::domain::hostname::Hostname;
 use crate::domain::route::{Owner, Route, RouteOptions};
-use crate::domain::zone::{TlsMode, managed_zones, zone_of};
+use crate::domain::zone::{TlsMode, is_reserved, managed_zones, zone_of};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::ids::RouteId;
 use crate::state::State;
 
-/// Hosts that the daemon owns in every Zone (ADR-0008).
-const RESERVED: [&str; 2] = ["ca", "status"];
 const MAX_LABEL_CHARACTERS: usize = 64;
 
 /// The checks run in the order of the implementation plan, §6.1, so that a request with several
@@ -34,7 +33,7 @@ pub(super) fn register(
         return Err(DaemonError::new(ErrorCode::Unsupported, message)
             .with_hint("register without them; the Route stays until it is unregistered"));
     }
-    if is_reserved(&hostname, zones.keys()) {
+    if is_reserved(&hostname, &zones) {
         let message = format!("`{hostname}` is reserved for dns-manager");
         return Err(DaemonError::new(ErrorCode::NameReserved, message));
     }
@@ -68,9 +67,14 @@ pub(super) fn register(
     } else {
         same_upstream && own.is_some_and(|route| route.options.allow_remote_upstream)
     };
+    let site = Site {
+        hostname: &hostname,
+        wildcard: request.wildcard,
+        host_header: request.host_header.as_deref(),
+    };
     upstream::check(
         &request.upstream,
-        request.host_header.as_deref(),
+        &site,
         allow_remote_upstream,
         state.node.advertised_address,
     )?;
@@ -90,6 +94,8 @@ pub(super) fn register(
         let mut route = old.clone();
         if !same_upstream {
             route.upstream = request.upstream.clone();
+            // What a later version stored about the Upstream stays (ADR-0008).
+            route.upstream.extra.clone_from(&old.upstream.extra);
         }
         route.options = options;
         // The new set replaces the old one, and M2 knows only the empty set.
@@ -173,13 +179,6 @@ fn owner_label(label: Option<&str>) -> Result<&str> {
         return Err(DaemonError::new(ErrorCode::InvalidRequest, message));
     }
     Ok(label)
-}
-
-fn is_reserved<'a>(hostname: &Hostname, mut zones: impl Iterator<Item = &'a Hostname>) -> bool {
-    let Some((first, rest)) = hostname.as_str().split_once('.') else {
-        return false;
-    };
-    RESERVED.contains(&first) && zones.any(|zone| zone.as_str() == rest)
 }
 
 fn check_user_sites(
