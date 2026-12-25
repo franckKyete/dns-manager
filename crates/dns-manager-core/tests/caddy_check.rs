@@ -401,18 +401,21 @@ async fn a_zone_page_that_caddy_refuses_is_left_out_and_blocks_nothing() {
     }
 }
 
-/// The Route on the Zone's own name is left out, and the page does not take the name instead.
+/// A wildcard Route on the Zone has both names of the page, so it is rejected, and the page that
+/// takes its place must not have the refused one.
 #[tokio::test]
 async fn a_route_on_a_refused_name_does_not_bring_it_back() {
-    // The user's wildcard site leaves the page nothing but the Zone's own name.
-    let host =
-        host("myapp.test:8443 {\n\trespond \"mine\"\n}\n*.myapp.test {\n\trespond \"mine\"\n}");
+    let host = host("myapp.test:8443 {\n\trespond \"mine\"\n}");
     let mut state = desired(THREE);
-    state.routes.insert(name("myapp.test"), route(3003));
+    let mut wildcard = route(3003);
+    wildcard.options.wildcard = true;
+    state.routes.insert(name("myapp.test"), wildcard);
     let checked = host.render(&state).await;
     assert_eq!(left_out(&checked), [("myapp.test", ErrorCode::ApplyFailed)]);
     assert_eq!(served(&checked).len(), 3);
-    assert!(!checked.file.artifact.contents().contains("# Zone "));
+    assert_eq!(checked.file.refused_pages, ["myapp.test".to_owned()].into());
+    let contents = checked.file.artifact.contents();
+    assert!(contents.contains("\n*.myapp.test {"), "{contents}");
     assert_eq!(host.render(&state).await, checked);
 }
 
