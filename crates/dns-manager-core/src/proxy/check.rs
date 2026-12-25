@@ -344,7 +344,10 @@ fn without(
             ErrorCode::ApplyFailed,
             format!("`caddy adapt` rejects the site of {hostname} beside your Caddyfile"),
         )
-        .with_hint("look for the name in the Caddyfile, or register the Route differently");
+        .with_hint(
+            "look for the name in the Caddyfile, or register the Route differently; if you only \
+             changed the Caddyfile, then run `sudo systemctl restart dns-manager`",
+        );
         result.left_out.insert(hostname.clone(), error);
     }
     result
@@ -376,7 +379,7 @@ fn clear(dir: &Path) -> io::Result<()> {
 fn unusable(reason: &str) -> DaemonError {
     DaemonError::new(
         ErrorCode::ApplyFailed,
-        format!("{CADDYFILE} cannot be checked, and is the likely cause: {reason}"),
+        format!("{CADDYFILE} cannot be checked: {reason}"),
     )
     .with_hint(
         "see what `caddy adapt --config /etc/caddy/Caddyfile` says; the check also fails on \

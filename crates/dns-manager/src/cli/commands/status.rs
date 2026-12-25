@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use dns_manager_core::diagnostics::status::{
-    ApplyResult, DaemonState, StatusSnapshot, SubsystemStatus, WarningId, ZoneDnsState,
+    ApplyResult, DaemonState, StatusSnapshot, SubsystemStatus, Subsystems, WarningId, ZoneDnsState,
+    ZoneProxyState,
 };
 use dns_manager_core::paths::Paths;
 use time::OffsetDateTime;
@@ -57,14 +58,48 @@ fn describe(status: &StatusSnapshot, now: OffsetDateTime) -> String {
             ZoneDnsState::Failed => "failed",
             ZoneDnsState::Unknown => "unknown",
         };
+        let proxy = match zone.proxy {
+            Some(ZoneProxyState::Applied) => ", proxy applied",
+            Some(ZoneProxyState::Pending) => ", proxy pending",
+            Some(ZoneProxyState::Failed) => ", proxy failed",
+            Some(ZoneProxyState::Unknown) => ", proxy unknown",
+            // A host that only uses DNS has no use for it.
+            Some(ZoneProxyState::NotSetUp) | None => "",
+        };
         let label = if index == 0 { "Zones" } else { "" };
-        row(label, &format!("{:<width$}  {dns}", zone.name.as_str()));
+        row(
+            label,
+            &format!("{:<width$}  {dns}{proxy}", zone.name.as_str()),
+        );
     }
-    row("DNS", &describe_subsystem(&status.subsystems.dns));
+    let subsystems = &status.subsystems;
+    row("DNS", &describe_subsystem(&subsystems.dns, "dnsmasq"));
+    if subsystems.proxy.last_result.is_some() {
+        row("Proxy", &describe_subsystem(&subsystems.proxy, "caddy"));
+    }
+    let routes = &status.routes;
+    let counts: Vec<_> = [
+        (routes.pending, "pending"),
+        (routes.healthy, "healthy"),
+        (routes.unhealthy, "unhealthy"),
+        (routes.failed, "failed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, state)| format!("{count} {state}"))
+    .collect();
+    if !counts.is_empty() {
+        let why = if routes.failed > 0 {
+            " (`dns-manager doctor` says why)"
+        } else {
+            ""
+        };
+        row("Routes", &format!("{}{why}", counts.join(", ")));
+    }
 
     for (index, warning) in status.warnings.iter().enumerate() {
         row(if index == 0 { "Warnings" } else { "" }, &warning.message);
-        if let Some(advice) = advice(warning.id, &status.subsystems.dns) {
+        if let Some(advice) = advice(warning.id, subsystems) {
             row("", &format!("-> {advice}"));
         }
     }
@@ -72,7 +107,7 @@ fn describe(status: &StatusSnapshot, now: OffsetDateTime) -> String {
     text
 }
 
-fn describe_subsystem(status: &SubsystemStatus) -> String {
+fn describe_subsystem(status: &SubsystemStatus, unit: &str) -> String {
     let revision = status
         .applied_revision
         .map(|revision| format!(" revision {revision}"))
@@ -88,29 +123,51 @@ fn describe_subsystem(status: &SubsystemStatus) -> String {
         Some(ApplyResult::Unknown) => "unknown".to_owned(),
     };
     if let Some(state) = &status.unit_state {
-        let _ = write!(text, ", dnsmasq is {state}");
+        let _ = write!(text, ", {unit} is {state}");
     }
     text
 }
 
 /// What to do about a warning, unless its message says so.
-fn advice(warning: WarningId, dns: &SubsystemStatus) -> Option<&str> {
-    match warning {
+fn advice(warning: WarningId, subsystems: &Subsystems) -> Option<String> {
+    let text = match warning {
         WarningId::NoLanAddress => Some(
             "other devices cannot reach the zones: connect to a network, or set \
              `network.advertised_address`",
         ),
         WarningId::ConfiguredInterfaceUnusable => Some("check `network.advertised_interface`"),
         WarningId::ApplyFailed => {
-            let hint = dns
-                .last_error
-                .as_ref()
-                .and_then(|error| error.hint.as_deref());
-            Some(
-                hint.unwrap_or("see `journalctl -u dns-manager`; the daemon tries again by itself"),
-            )
+            let mut hints = Vec::new();
+            for status in [&subsystems.dns, &subsystems.proxy] {
+                let Some(error) = &status.last_error else {
+                    continue;
+                };
+                let hint = error
+                    .hint
+                    .as_deref()
+                    .unwrap_or("see `journalctl -u dns-manager`; the daemon tries again by itself");
+                if !hints.contains(&hint) {
+                    hints.push(hint);
+                }
+            }
+            return (!hints.is_empty()).then(|| hints.join("; "));
         }
-        WarningId::UnitNotActive => Some("see `systemctl status dnsmasq`"),
+        WarningId::UnitNotActive => {
+            let units = [(&subsystems.dns, "dnsmasq"), (&subsystems.proxy, "caddy")];
+            let down: Vec<_> = units
+                .into_iter()
+                .filter(|(status, _)| status.inactive_unit_state().is_some())
+                .map(|(_, unit)| format!("`systemctl status {unit}`"))
+                .collect();
+            return (!down.is_empty()).then(|| format!("see {}", down.join(" and ")));
+        }
+        WarningId::SiteReplacesPage => Some(
+            "nothing to do if that is meant; else remove or rename that site in your Caddyfile",
+        ),
+        WarningId::CaddyfileUnchecked => Some(
+            "a name that your Caddyfile takes too stops every Route change; `dns-manager doctor` \
+             says what to do",
+        ),
         WarningId::ConfigReloadFailed => Some("correct it and run `sudo dns-manager reload`"),
         WarningId::StateNotSaved => {
             Some("check the free space and the permissions of the state directory")
@@ -120,7 +177,8 @@ fn advice(warning: WarningId, dns: &SubsystemStatus) -> Option<&str> {
         | WarningId::StateRecovered
         | WarningId::NetworkUnreadable
         | WarningId::Unknown => None,
-    }
+    };
+    text.map(Into::into)
 }
 
 /// The two largest units, for example `2h 5m`.
@@ -211,6 +269,51 @@ Warnings   dns: bad
            dns: the service is failed
            -> see `systemctl status dnsmasq`"
         );
+    }
+
+    #[test]
+    fn routes_and_the_proxy_have_their_rows() {
+        let mut status = status();
+        status["zones"][0]["proxy"] = "failed".into();
+        status["zones"][1]["proxy"] = "applied".into();
+        status["subsystems"]["proxy"] = json!({
+            "last_result": "failed", "unit_state": "failed",
+            "last_error": { "code": "apply-failed", "message": "bad", "hint": "see port 80" }
+        });
+        status["routes"] = json!({ "pending": 2, "failed": 1 });
+        status["warnings"] = json!([
+            { "id": "apply-failed", "message": "proxy: bad" },
+            { "id": "unit-not-active", "message": "proxy: the service is failed" },
+            { "id": "caddyfile-unchecked", "message": "cannot check" }
+        ]);
+        let text = text(status);
+        assert!(
+            text.contains(
+                "\
+Zones      a.test     applied, proxy failed
+           long.test  applied, proxy applied
+DNS        applied revision 4, dnsmasq is active
+Proxy      the last apply failed, caddy is failed
+Routes     2 pending, 1 failed (`dns-manager doctor` says why)
+Warnings   proxy: bad
+           -> see port 80
+           proxy: the service is failed
+           -> see `systemctl status caddy`
+           cannot check
+           -> "
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_host_without_caddy_shows_no_proxy_state_for_its_zones() {
+        let mut status = status();
+        status["zones"][0]["proxy"] = "not-set-up".into();
+        status["subsystems"]["proxy"] = json!({ "last_result": "not-set-up" });
+        let text = text(status);
+        assert!(text.contains("a.test     applied\n"), "{text}");
+        assert!(text.ends_with("Proxy      not set up"), "{text}");
     }
 
     #[test]

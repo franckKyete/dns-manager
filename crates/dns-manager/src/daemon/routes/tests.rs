@@ -15,6 +15,7 @@ use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::{EventBus, SubsystemId};
 use dns_manager_core::net::NetworkSnapshot;
 use dns_manager_core::paths::Paths;
+use dns_manager_core::proxy::proof::Proof;
 use dns_manager_core::reconcile::pipeline::{Artifact, DesiredState, Rendered, Subsystem};
 use dns_manager_core::reconcile::{NetworkSource, Reconciler, Setup};
 use dns_manager_core::service::testing::FakeUnits;
@@ -193,7 +194,9 @@ async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
             units,
             network: Arc::new(NoNetwork),
             status: handle.status(),
+            routes: handle.routes(),
             config: handle.config(),
+            proof: Proof::new(Doctor::ANSWER_TIMEOUT),
             verifier: Verifier::new(Doctor::ANSWER_TIMEOUT),
         }),
         reloader: Reloader::new(paths.clone(), handle.clone()),

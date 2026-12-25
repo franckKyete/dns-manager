@@ -446,9 +446,13 @@ async fn a_route_that_is_left_out_has_its_own_error_and_leaves_the_others() {
     assert_eq!(route.state, RouteState::Failed);
     assert_eq!(route.error.unwrap().message, "collision");
     assert_eq!(daemon.status().daemon.state, DaemonState::Ready);
+    let counts = daemon.status().routes;
+    assert_eq!((counts.pending, counts.failed), (1, 1));
 
     daemon.set_routes(&[("api.a.test", 3000)]).await;
     assert_eq!(daemon.handle.routes().borrow().routes.len(), 1);
+    let counts = daemon.status().routes;
+    assert_eq!((counts.pending, counts.failed), (1, 0));
 }
 
 #[tokio::test(start_paused = true)]

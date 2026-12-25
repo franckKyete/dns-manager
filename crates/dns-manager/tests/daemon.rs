@@ -385,7 +385,10 @@ fn doctor_reports_to_every_member() {
     let output = host.as_user(&["doctor"]);
     assert_eq!(output.status.code(), Some(5), "{output:?}");
     let text = stdout(&output);
-    assert!(text.contains("\nFAIL     state        revision "), "{text}");
+    assert!(
+        text.contains("\nFAIL     state         revision "),
+        "{text}"
+    );
     assert!(text.contains(" failed, "), "{text}");
     assert_eq!(stderr(&output), "");
 }

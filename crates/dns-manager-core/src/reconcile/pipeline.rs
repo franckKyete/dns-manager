@@ -65,6 +65,17 @@ impl From<Artifact> for Rendered {
     }
 }
 
+/// What the user should know about their Caddyfile and the Caddy file beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CaddyfileNotes {
+    /// Why the Caddyfile could not be checked.
+    pub unchecked: Option<DaemonError>,
+    /// The Zones whose page for unknown names a `*.<zone>` site of the user replaces.
+    pub replaced_pages: BTreeSet<Hostname>,
+    /// The names left off the Zone pages because Caddy refuses them beside the Caddyfile.
+    pub refused_pages: BTreeSet<String>,
+}
+
 /// The complete text of the Managed Artifact of one subsystem.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Artifact(String);
@@ -119,6 +130,12 @@ pub trait Subsystem: Send + Sync {
     /// a subsystem that serves no Routes.
     fn served_on_disk(&self) -> BTreeSet<Hostname> {
         BTreeSet::new()
+    }
+
+    /// What the last [`render`](Self::render) found out about the user's own configuration.
+    /// `None` for a service without such a configuration.
+    fn caddyfile_notes(&self) -> Option<CaddyfileNotes> {
+        None
     }
 
     /// Equal states give equal artifacts.

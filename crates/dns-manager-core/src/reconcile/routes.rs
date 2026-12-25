@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use super::pipeline::LeftOut;
+use crate::diagnostics::status::RouteCounts;
 use crate::domain::hostname::Hostname;
 use crate::domain::route::Route;
 use crate::error::DaemonError;
@@ -25,6 +26,21 @@ pub struct Routes {
     /// The last run of the proxy that finished, since the daemon started. A removed Route has no
     /// entry, so this is how to tell whether its removal is applied.
     pub last_run: Option<LastRun>,
+}
+
+impl Routes {
+    /// How many Routes are in each state.
+    pub fn counts(&self) -> RouteCounts {
+        let mut counts = RouteCounts::default();
+        for status in self.routes.values() {
+            match status.state {
+                RouteState::Pending => counts.pending += 1,
+                RouteState::Failed => counts.failed += 1,
+                RouteState::Unknown => {}
+            }
+        }
+        counts
+    }
 }
 
 /// Whether the proxy serves a stored Route.
@@ -106,6 +122,10 @@ impl RouteBook {
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<Routes>> {
         self.sender.subscribe()
+    }
+
+    pub(super) fn counts(&self) -> RouteCounts {
+        self.sender.borrow().counts()
     }
 
     pub(super) fn set_desired(&mut self, stored: &BTreeMap<Hostname, Route>) {

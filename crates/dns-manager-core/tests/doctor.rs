@@ -20,8 +20,10 @@ use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::SubsystemId;
 use dns_manager_core::net::{AddressInfo, NetworkSnapshot};
 use dns_manager_core::paths::Paths;
-use dns_manager_core::reconcile::NetworkSource;
-use dns_manager_core::reconcile::pipeline::Artifact;
+use dns_manager_core::proxy::adapt::IMPORT_LINE;
+use dns_manager_core::proxy::proof::Proof;
+use dns_manager_core::reconcile::pipeline::{Artifact, CaddyfileNotes};
+use dns_manager_core::reconcile::{NetworkSource, RouteState, RouteStatus, Routes};
 use dns_manager_core::service::testing::FakeUnits;
 use dns_manager_core::service::traits::{UnitController, UnitState, UnitStateChange};
 use dns_manager_core::service::units;
@@ -30,13 +32,15 @@ use hickory_resolver::proto::op::{Message, ResponseCode};
 use hickory_resolver::proto::rr::{RData, Record, RecordType};
 use serde_json::json;
 use time::OffsetDateTime;
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 const ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 42);
 const DNS: SubsystemId = SubsystemId::Dns;
+const PROXY: SubsystemId = SubsystemId::Proxy;
 const CONFIG: &str = "[[zones]]\nname = \"a.test\"\n\n[[zones]]\nname = \"b.test\"\n";
 const INCLUDE: &str = "conf-dir=/etc/dnsmasq.d/dns-manager,*.conf # managed by dns-manager\n";
 const RESOLV_CONF: &str = "/run/systemd/resolve/resolv.conf";
@@ -115,9 +119,81 @@ struct Host {
     status: StatusPublisher,
     config: watch::Sender<Arc<Config>>,
     doctor: Doctor,
+    routes: watch::Sender<Arc<Routes>>,
+    /// What the proof page of the fake Caddy answers.
+    served: Arc<Mutex<String>>,
+}
+
+/// Stands in for the proof page of Caddy.
+async fn proof_server(served: Arc<Mutex<String>>) -> SocketAddr {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = served.lock().unwrap().clone();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    address
+}
+
+fn route_status(error: Option<DaemonError>) -> RouteStatus {
+    RouteStatus {
+        revision: 4,
+        applied: error.is_none(),
+        state: if error.is_some() {
+            RouteState::Failed
+        } else {
+            RouteState::Pending
+        },
+        error,
+    }
 }
 
 impl Host {
+    /// A healthy host that serves Routes: Caddy is set up, and serves the applied Caddy file.
+    async fn with_routes() -> Self {
+        let mut host = Self::healthy().await;
+        let caddy_file = "\nhttp://dns-manager.invalid {\n\trespond \"v1\"\n}\n";
+        host.write("/etc/caddy/Caddyfile", IMPORT_LINE);
+        host.write("/etc/caddy/dns-manager/dns-manager.caddy", caddy_file);
+        *host.served.lock().unwrap() = "v1".into();
+        host.facts(|facts| {
+            facts.set_input_revision(PROXY, 4);
+            facts.set_unit_state(PROXY, Some("active".into()));
+            facts.record_applied(PROXY, 4, Artifact::new(caddy_file).hash());
+        });
+        host.set_routes(&[("app.a.test", None)]);
+        host
+    }
+
+    fn set_routes(&self, routes: &[(&str, Option<DaemonError>)]) {
+        let routes = routes
+            .iter()
+            .map(|(name, error)| (name.parse().unwrap(), route_status(error.clone())))
+            .collect();
+        self.routes.send_replace(Arc::new(Routes {
+            routes,
+            ..Routes::default()
+        }));
+    }
+
+    /// Sockets on port 80 as inodes, which root opened.
+    fn listen_on_80(&self, inodes: &[u64]) {
+        let lines = inodes
+            .iter()
+            .map(|inode| format!("1: 00000000:0050 00000000:0000 0A 0:0 0:0 0 0 0 {inode} 2\n"));
+        let table = format!("header\n{}", lines.collect::<String>());
+        self.write("/proc/net/tcp6", &table);
+    }
+
     async fn healthy() -> Self {
         let root = tempfile::tempdir().unwrap();
         let paths = Paths::with_root(root.path());
@@ -131,8 +207,13 @@ impl Host {
             units::DAEMON,
         ]));
         let verifier = Verifier::with_server(dns_server().await, Doctor::ANSWER_TIMEOUT);
+        let served = Arc::new(Mutex::new(String::new()));
+        let routes = watch::Sender::new(Arc::new(Routes::default()));
+        let proof = Proof::with_server(proof_server(served.clone()).await, Doctor::ANSWER_TIMEOUT);
         let mut host = Self {
             doctor: Doctor {
+                routes: routes.subscribe(),
+                proof,
                 paths,
                 units: units.clone(),
                 network: network(&[ADDRESS]),
@@ -144,6 +225,8 @@ impl Host {
             units,
             status,
             config,
+            routes,
+            served,
         };
         for package in [
             "dnsmasq-2.91-1",
@@ -246,7 +329,10 @@ impl Host {
                 "dns-answers",
                 "state",
                 "config",
-                "address"
+                "address",
+                "ports-80-443",
+                "caddy-import",
+                "routes"
             ]
         );
         for check in &report.checks {
@@ -295,6 +381,9 @@ async fn the_report_of_a_healthy_host_is_stable() {
                 pass("state", "the state was loaded without repair, and revision 4 is applied"),
                 pass("config", "config.toml is valid and in use"),
                 pass("address", "192.0.2.42 is advertised (default-route interface enp3s0)"),
+                pass("ports-80-443", "ports 80 and 443 are free"),
+                pass("caddy-import", "Caddy is not set up for dns-manager, which only Routes need"),
+                pass("routes", "no Route is registered"),
             ],
         })
     );
@@ -1020,4 +1109,182 @@ async fn the_doctor_changes_nothing() {
     files(host.root.path(), &mut after);
     assert_eq!(before, after);
     assert_eq!(host.units.actions(), []);
+}
+
+const CADDY_CHECKS: [&str; 3] = ["ports-80-443", "caddy-import", "routes"];
+
+#[tokio::test]
+async fn a_host_that_only_uses_dns_has_nothing_to_hear_about_caddy() {
+    let mut host = Host::healthy().await;
+    // Another web server, no Caddy, and a proxy that found nothing to do.
+    host.listen_on_80(&[20]);
+    host.reveal(20, 30, "nginx");
+    host.unit(units::CADDY, "not-found", "inactive", false);
+    fs::remove_dir_all(host.path("/var/lib/pacman/local/caddy-2.10.0-1")).unwrap();
+    host.facts(|facts| {
+        facts.set_input_revision(PROXY, 4);
+        facts.record_not_set_up(PROXY, 4);
+    });
+    let report = host.report().await;
+    assert_eq!(report.severity, Pass, "{report:?}");
+}
+
+#[tokio::test]
+async fn a_host_that_serves_its_routes_passes() {
+    let host = Host::with_routes().await;
+    host.listen_on_80(&[20]);
+    let report = host.report().await;
+    assert_eq!(report.severity, Pass, "{report:?}");
+    let summary = find(&report, "routes").summary;
+    assert!(summary.contains("the proof page shows"), "{summary}");
+}
+
+#[tokio::test]
+async fn every_failed_route_is_listed_with_its_reason() {
+    let host = Host::with_routes().await;
+    let conflict = DaemonError::new(ErrorCode::SiteConflict, "your Caddyfile serves it")
+        .with_hint("remove that site");
+    let rejected = DaemonError::new(ErrorCode::ApplyFailed, "`caddy adapt` rejects it");
+    host.set_routes(&[
+        ("a.a.test", Some(conflict)),
+        ("b.a.test", Some(rejected)),
+        ("c.a.test", None),
+        ("d.a.test", None),
+        ("e.a.test", None),
+        ("f.a.test", None),
+    ]);
+    let check = host.check("routes").await;
+    let summary = "2 Routes fail:\na.a.test: your Caddyfile serves it";
+    assert_check(&check, Fail, summary, "remove that site");
+    let summary = "b.a.test: `caddy adapt` rejects it";
+    assert_check(&check, Fail, summary, "dns-manager unregister");
+    assert!(!check.summary.contains("c.a.test"), "{check:?}");
+}
+
+#[tokio::test]
+async fn a_caddy_that_serves_something_else_is_found_out() {
+    let host = Host::with_routes().await;
+    *host.served.lock().unwrap() = "v0".into();
+    let check = host.check("routes").await;
+    assert_check(&check, Fail, "does not show the applied", "http_port");
+}
+
+#[tokio::test]
+async fn a_stopped_caddy_is_to_be_started_not_reconfigured() {
+    let host = Host::with_routes().await;
+    host.unit(units::CADDY, "loaded", "inactive", true);
+    *host.served.lock().unwrap() = "v0".into();
+    let check = host.check("routes").await;
+    assert_check(&check, Fail, "is inactive", "enable --now caddy.service");
+    assert!(!check.hint.unwrap().contains("http_port"));
+
+    // Without a Route, `units` does not say it.
+    host.set_routes(&[]);
+    let check = host.check("routes").await;
+    assert_check(&check, Warn, "is inactive", "enable --now caddy.service");
+}
+
+#[tokio::test]
+async fn unreadable_web_sockets_do_not_concern_a_host_that_only_uses_dns() {
+    let host = Host::healthy().await;
+    fs::create_dir_all(host.path("/proc/net/tcp6")).unwrap();
+    assert_eq!(host.check("ports-80-443").await.severity, Pass);
+    host.set_routes(&[("app.a.test", None)]);
+    assert_eq!(host.check("ports-80-443").await.severity, Warn);
+}
+
+#[tokio::test]
+async fn a_missing_caddy_is_a_failure_once_a_route_exists() {
+    let host = Host::with_routes().await;
+    host.unit(units::CADDY, "not-found", "inactive", false);
+    fs::remove_dir_all(host.path("/var/lib/pacman/local/caddy-2.10.0-1")).unwrap();
+    let report = host.report().await;
+    let check = find(&report, "packages");
+    assert_check(&check, Fail, "caddy is not installed", "pacman -S caddy");
+    let check = find(&report, "units");
+    assert_check(&check, Fail, "caddy.service does not exist", "bootstrap");
+
+    for (active, summary, hint) in [
+        ("inactive", "is inactive", "enable --now caddy"),
+        ("failed", "has failed", "journalctl -u caddy"),
+    ] {
+        host.unit(units::CADDY, "loaded", active, true);
+        assert_check(&host.check("units").await, Fail, summary, hint);
+    }
+    host.unit(units::CADDY, "loaded", "active", false);
+    let check = host.check("units").await;
+    assert_check(&check, Warn, "not enabled", "systemctl enable caddy");
+}
+
+#[tokio::test]
+async fn others_on_ports_80_and_443() {
+    let host = Host::with_routes().await;
+    host.listen_on_80(&[20]);
+    host.reveal(20, 30, "nginx");
+    let check = host.check("ports-80-443").await;
+    assert_check(&check, Fail, "nginx (pid 30)", "reload-or-restart caddy");
+
+    // Without a Route nothing is broken yet, though Caddy is set up.
+    host.set_routes(&[]);
+    assert_eq!(host.check("ports-80-443").await.severity, Warn);
+
+    // While Caddy is down, what only root can see is not taken for it.
+    let host = Host::with_routes().await;
+    host.listen_on_80(&[20]);
+    host.unit(units::CADDY, "loaded", "failed", true);
+    let check = host.check("ports-80-443").await;
+    assert_check(&check, Fail, "only root can see", "sudo ss");
+}
+
+#[tokio::test]
+async fn the_import_line_and_the_caddy_file() {
+    let host = Host::with_routes().await;
+    let check = "caddy-import";
+    host.write("/etc/caddy/Caddyfile", ":80\n");
+    assert_check(
+        &host.check(check).await,
+        Fail,
+        "does not import",
+        "bootstrap",
+    );
+
+    host.write("/etc/caddy/Caddyfile", IMPORT_LINE);
+    let live = "/etc/caddy/dns-manager/dns-manager.caddy";
+    host.write(live, "changed\n");
+    let found = host.check(check).await;
+    assert_check(&found, Fail, "something else changed", "dns-manager reload");
+
+    fs::remove_file(host.path(live)).unwrap();
+    assert_check(&host.check(check).await, Fail, "is missing", "reload");
+}
+
+#[tokio::test]
+async fn a_caddyfile_that_cannot_be_checked_is_named_with_the_reason() {
+    let mut host = Host::with_routes().await;
+    let reason = "/etc/caddy/Caddyfile cannot be checked: it imports files by a relative path";
+    host.facts(|facts| {
+        facts.set_caddyfile_notes(CaddyfileNotes {
+            unchecked: Some(DaemonError::new(ErrorCode::ApplyFailed, reason)),
+            ..CaddyfileNotes::default()
+        });
+    });
+    let check = host.check("caddy-import").await;
+    assert_check(&check, Warn, reason, "absolute paths");
+}
+
+#[tokio::test]
+async fn a_failed_apply_of_the_caddy_file_is_reported() {
+    let mut host = Host::with_routes().await;
+    host.facts(|facts| {
+        let error = DaemonError::new(ErrorCode::ApplyFailed, "address already in use")
+            .with_hint("look at port 80");
+        facts.record_failed(PROXY, error, true);
+    });
+    let report = host.report().await;
+    let check = find(&report, "caddy-import");
+    assert_check(&check, Fail, "address already in use", "look at port 80");
+    assert_eq!(find(&report, "state").severity, Pass, "{report:?}");
+    for id in CADDY_CHECKS {
+        assert_ne!(find(&report, id).severity, Severity::Unknown);
+    }
 }

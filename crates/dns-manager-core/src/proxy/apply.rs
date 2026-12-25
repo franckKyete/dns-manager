@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ use crate::events::SubsystemId;
 use crate::managed_file::DropInFiles;
 use crate::paths::Paths;
 use crate::reconcile::pipeline::{
-    Artifact, DesiredState, MIN_RELOAD_INTERVAL, Rendered, Subsystem,
+    Artifact, CaddyfileNotes, DesiredState, MIN_RELOAD_INTERVAL, Rendered, Subsystem,
 };
 use crate::service::traits::UnitController;
 use crate::service::units;
@@ -33,9 +33,9 @@ pub struct ProxyManager {
     units: Arc<dyn UnitController>,
     check: RouteCheck,
     proof: Proof,
-    /// Why the last rendered file could not be checked. A reload that fails then is likely the
-    /// Caddyfile's fault.
-    caddyfile_error: Mutex<Option<DaemonError>>,
+    /// What the last render found. A reload that fails is likely the Caddyfile's fault if that
+    /// could not be checked.
+    notes: Mutex<CaddyfileNotes>,
 }
 
 impl ProxyManager {
@@ -51,7 +51,7 @@ impl ProxyManager {
             paths,
             units,
             proof,
-            caddyfile_error: Mutex::default(),
+            notes: Mutex::default(),
         }
     }
 
@@ -78,21 +78,17 @@ impl ProxyManager {
         blocking(move || operation(&files)).await
     }
 
-    fn set_caddyfile_error(&self, error: Option<DaemonError>) {
-        *self
-            .caddyfile_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = error;
+    fn notes(&self) -> MutexGuard<'_, CaddyfileNotes> {
+        self.notes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Adds to a failed reload that the Caddyfile is the likely cause, if it could not be checked.
     fn name_caddyfile(&self, mut error: DaemonError) -> DaemonError {
-        let caddyfile = self
-            .caddyfile_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(caddyfile) = caddyfile.as_ref() {
-            error.message = format!("{}; {}", error.message, caddyfile.message);
+        if let Some(caddyfile) = &self.notes().unchecked {
+            error.message = format!(
+                "{}; the likely cause is that {}",
+                error.message, caddyfile.message
+            );
             error.hint.clone_from(&caddyfile.hint);
         }
         error
@@ -149,13 +145,25 @@ impl Subsystem for ProxyManager {
             .collect()
     }
 
+    fn caddyfile_notes(&self) -> Option<CaddyfileNotes> {
+        Some(self.notes().clone())
+    }
+
     async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
         // Before the check, which needs `caddy` to be there.
         if let Some(reason) = self.not_set_up().await? {
+            *self.notes() = CaddyfileNotes::default();
             return Ok(Rendered::not_set_up(reason));
         }
-        let checked = self.check.render(desired).await?;
-        self.set_caddyfile_error(checked.caddyfile_error.clone());
+        // A failed check says nothing new about the user's sites, so what was found stays.
+        let checked = self.check.render(desired).await.inspect_err(|_| {
+            self.notes().unchecked = None;
+        })?;
+        *self.notes() = CaddyfileNotes {
+            unchecked: checked.caddyfile_error.clone(),
+            replaced_pages: checked.file.replaced_pages.clone(),
+            refused_pages: checked.file.refused_pages.clone(),
+        };
         Ok(checked.into())
     }
 
