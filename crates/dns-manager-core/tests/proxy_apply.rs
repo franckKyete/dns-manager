@@ -446,6 +446,22 @@ async fn a_failed_reload_names_a_caddyfile_that_cannot_be_checked() {
 }
 
 #[tokio::test]
+async fn a_relative_import_is_noted_as_the_reason_for_not_checking() {
+    let host = Host::new();
+    let caddyfile = format!("import sites/*.caddy\n{IMPORT_LINE}\n");
+    fs::write(host.paths.host("/etc/caddy/Caddyfile"), caddyfile).unwrap();
+    host.run(Some(3000)).await.unwrap();
+    let notes = host.proxy.caddyfile_notes().unwrap();
+    let reason = notes.unchecked.unwrap().message;
+    assert!(reason.contains("/etc/caddy/Caddyfile"), "{reason}");
+    assert!(reason.contains("relative path"), "{reason}");
+
+    fs::write(host.paths.host("/etc/caddy/Caddyfile"), IMPORT_LINE).unwrap();
+    host.run(Some(3000)).await.unwrap();
+    assert_eq!(host.proxy.caddyfile_notes(), Some(Default::default()));
+}
+
+#[tokio::test]
 async fn a_host_that_is_not_set_up_is_only_a_fault_with_routes() {
     let without_import = Host::new();
     fs::write(without_import.paths.host("/etc/caddy/Caddyfile"), "").unwrap();

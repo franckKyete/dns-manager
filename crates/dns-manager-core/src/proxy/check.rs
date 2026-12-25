@@ -376,7 +376,7 @@ fn clear(dir: &Path) -> io::Result<()> {
 fn unusable(reason: &str) -> DaemonError {
     DaemonError::new(
         ErrorCode::ApplyFailed,
-        format!("{CADDYFILE} cannot be checked, and is the likely cause: {reason}"),
+        format!("{CADDYFILE} cannot be checked: {reason}"),
     )
     .with_hint(
         "see what `caddy adapt --config /etc/caddy/Caddyfile` says; the check also fails on \

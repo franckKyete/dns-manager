@@ -75,6 +75,7 @@ mod tests {
     use dns_manager_core::diagnostics::status::StatusPublisher;
     use dns_manager_core::dns::verify::Verifier;
     use dns_manager_core::paths::Paths;
+    use dns_manager_core::proxy::proof::Proof;
     use dns_manager_core::reconcile::KernelNetwork;
     use dns_manager_core::service::testing::FakeUnits;
     use time::OffsetDateTime;
@@ -99,6 +100,8 @@ mod tests {
             status: status.subscribe(),
             config: config.subscribe(),
             verifier: Verifier::with_server(server, Doctor::ANSWER_TIMEOUT),
+            routes: watch::Sender::default().subscribe(),
+            proof: Proof::with_server(server, Doctor::ANSWER_TIMEOUT),
         });
         let ask = || {
             let doctor = doctor.clone();
@@ -122,6 +125,6 @@ mod tests {
 
         // The only caller goes away before the end.
         drop(doctor.join());
-        assert_eq!(doctor.run().await.checks.len(), 8);
+        assert_eq!(doctor.run().await.checks.len(), 11);
     }
 }
