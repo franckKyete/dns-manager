@@ -7,9 +7,10 @@ use super::apply::changed_meanwhile;
 use super::dnsmasq_conf::without_managed_lines;
 use super::files::{Dir, Meta, temporary_name};
 use super::inspect::ConfFile;
-use super::manifest::{AppendLine, Entry, Manifest, Record};
+use super::manifest::{Entry, Manifest, Record};
 use super::{Host, Target, sha256_hex, unified_diff};
 use crate::error::{DaemonError, Result};
+use crate::service::traits::UnitState;
 use crate::service::units;
 
 /// One step of the teardown. `Display` describes it in a few words.
@@ -56,6 +57,10 @@ pub enum Undo {
     ForgetRecord,
     /// For a unit that was active before the bootstrap, so that it reads the old configuration.
     RestartUnit {
+        unit: &'static str,
+    },
+    /// The same for Caddy, which is never restarted.
+    ReloadUnit {
         unit: &'static str,
     },
 }
@@ -115,6 +120,9 @@ impl fmt::Display for Undo {
             Self::RestartUnit { unit } => {
                 write!(f, "restart {unit}, so that it reads the configuration")
             }
+            Self::ReloadUnit { unit } => {
+                write!(f, "reload {unit}, so that it reads the configuration")
+            }
         }
     }
 }
@@ -145,19 +153,29 @@ pub async fn plan(host: &Host) -> Result<TeardownPlan> {
     let manifest = recorded.unwrap_or_else(Manifest::new);
 
     let mut files = Vec::new();
-    plan.restore_conf(host, record.as_ref(), manifest.append(), &mut files)?;
-    if let Some((dir, name)) = Dir::parent_of(&host.path(Target::DnsmasqConf))?
-        && dir.contains(temporary_name(&name))?
-    {
-        files.push(Undo::RemoveUnfinished {
-            path: Target::DnsmasqConf,
-        });
+    for path in EDITED {
+        plan.restore_file(host, record.as_ref(), &manifest, path, &mut files)?;
     }
-    plan.clear_managed_dir(host, &manifest, &mut files)?;
-    if manifest.created_dir(Target::DropInParent) {
-        files.push(Undo::RemoveDir {
-            path: Target::DropInParent,
-        });
+    for path in [
+        Target::DnsmasqConf,
+        Target::Caddyfile,
+        Target::CaddyfileCheck,
+        Target::CaddySample,
+    ] {
+        if let Some((dir, name)) = Dir::parent_of(&host.path(path))?
+            && dir.contains(temporary_name(&name))?
+        {
+            files.push(Undo::RemoveUnfinished { path });
+        }
+    }
+    for (dir, parent) in [
+        (Target::ManagedDir, Target::DropInParent),
+        (Target::CaddyManagedDir, Target::CaddyDir),
+    ] {
+        plan.clear_managed_dir(host, &manifest, dir, &mut files)?;
+        if manifest.created_dir(parent) {
+            files.push(Undo::RemoveDir { path: parent });
+        }
     }
     if has_manifest {
         files.push(Undo::ForgetRecord);
@@ -173,19 +191,23 @@ pub async fn plan(host: &Host) -> Result<TeardownPlan> {
     Ok(plan)
 }
 
+/// The files of the administrator that bootstrap adds a line to.
+const EDITED: [Target; 2] = [Target::DnsmasqConf, Target::Caddyfile];
+
 impl TeardownPlan {
-    fn restore_conf(
+    fn restore_file(
         &mut self,
         host: &Host,
         record: Option<&Record>,
-        append: Option<&AppendLine>,
+        manifest: &Manifest,
+        path: Target,
         steps: &mut Vec<Undo>,
     ) -> Result<()> {
-        let path = Target::DnsmasqConf;
-        let conf = ConfFile::read(host)?;
+        let append = manifest.append(path);
+        let conf = ConfFile::read(host, path)?;
         let Some(before) = conf.contents else {
             if let Some(backup) = append.and_then(|append| append.backup.as_deref()) {
-                self.keeps_backup(host, backup, "does not exist any more");
+                self.keeps_backup(host, path, backup, "does not exist any more");
             }
             return Ok(());
         };
@@ -198,7 +220,7 @@ impl TeardownPlan {
                 _ => Some(None),
             };
             if let Some(after) = original {
-                self.edit(conf.is_link, before, after, true, steps);
+                self.edit(path, conf.is_link, before, after, true, steps);
                 return Ok(());
             }
             self.warnings.push(format!(
@@ -209,23 +231,23 @@ impl TeardownPlan {
             && append.sha256_before.as_deref() != Some(&sha256)
             && let Some(backup) = &append.backup
         {
-            self.keeps_backup(host, backup, "was edited after the bootstrap");
+            self.keeps_backup(host, path, backup, "was edited after the bootstrap");
         }
         if let Some(after) = without_managed_lines(&before) {
-            self.edit(conf.is_link, before, Some(after), false, steps);
+            self.edit(path, conf.is_link, before, Some(after), false, steps);
         }
         Ok(())
     }
 
     fn edit(
         &mut self,
+        path: Target,
         is_link: bool,
         before: Vec<u8>,
         after: Option<Vec<u8>>,
         original: bool,
         steps: &mut Vec<Undo>,
     ) {
-        let path = Target::DnsmasqConf;
         if is_link {
             self.warnings.push(format!(
                 "{path} is a symbolic link by now, so it is not edited: remove the lines that end \
@@ -242,10 +264,9 @@ impl TeardownPlan {
         });
     }
 
-    fn keeps_backup(&mut self, host: &Host, backup: &str, reason: &str) {
+    fn keeps_backup(&mut self, host: &Host, path: Target, backup: &str, reason: &str) {
         self.warnings.push(format!(
-            "{} {reason}, so it does not return to the original, which stays in {}",
-            Target::DnsmasqConf,
+            "{path} {reason}, so it does not return to the original, which stays in {}",
             host.paths.bootstrap_dir.join(backup).display()
         ));
     }
@@ -254,9 +275,9 @@ impl TeardownPlan {
         &mut self,
         host: &Host,
         manifest: &Manifest,
+        path: Target,
         steps: &mut Vec<Undo>,
     ) -> Result<()> {
-        let path = Target::ManagedDir;
         let Some((parent, name)) = Dir::parent_of(&host.path(path))? else {
             return Ok(());
         };
@@ -328,38 +349,70 @@ impl TeardownPlan {
             Err(error) => self.blockers.push(error),
         }
 
-        let unit = units::DNSMASQ;
-        let started = manifest.has(|entry| matches!(entry, Entry::UnitStart { .. }));
-        let mut restart = false;
-        match host.units.unit_state(unit).await {
-            Ok(dnsmasq) if dnsmasq.is_installed() => {
-                if started {
-                    if dnsmasq.active != "inactive" {
-                        self.steps.push(Undo::StopUnit { unit });
-                    }
-                } else {
-                    // Failed since the bootstrap, perhaps because of it.
-                    let broken = dnsmasq.active == "failed"
-                        && manifest.has(|entry| matches!(entry, Entry::UnitRestart { .. }));
-                    restart = (dnsmasq.is_active() || broken)
-                        && files.iter().any(|step| {
-                            matches!(step, Undo::RestoreFile { .. } | Undo::ClearDir { .. })
-                        });
+        // Last, so that a configuration a service rejects does not keep the rest from being undone.
+        let mut rereads = Vec::new();
+        for unit in [units::DNSMASQ, units::CADDY] {
+            match host.units.unit_state(unit).await {
+                Ok(state) if state.is_installed() => {
+                    rereads.extend(self.unit(unit, &state, manifest, &files));
                 }
-                if dnsmasq.enabled
-                    && manifest.has(|entry| matches!(entry, Entry::UnitEnable { .. }))
-                {
-                    self.steps.push(Undo::DisableUnit { unit });
-                }
+                Ok(_) => {}
+                Err(error) => self.blockers.push(error),
             }
-            Ok(_) => {}
-            Err(error) => self.blockers.push(error),
         }
         self.steps.extend(files);
-        // Last, so that a configuration dnsmasq rejects does not keep the rest from being undone.
-        if restart {
-            self.steps.push(Undo::RestartUnit { unit });
+        self.steps.append(&mut rereads);
+    }
+
+    /// Stops and disables a managed unit if bootstrap started or enabled it. Otherwise returns the
+    /// step that makes it read the restored files.
+    fn unit(
+        &mut self,
+        unit: &'static str,
+        state: &UnitState,
+        manifest: &Manifest,
+        files: &[Undo],
+    ) -> Option<Undo> {
+        let started =
+            manifest.has(|entry| matches!(entry, Entry::UnitStart { unit: of } if of == unit));
+        let is_caddy = unit == units::CADDY;
+        let mut reread = None;
+        if started {
+            if state.active != "inactive" {
+                self.steps.push(Undo::StopUnit { unit });
+            }
+        } else {
+            let (config, dir) = if is_caddy {
+                (Target::Caddyfile, Target::CaddyManagedDir)
+            } else {
+                (Target::DnsmasqConf, Target::ManagedDir)
+            };
+            let changes = files.iter().any(|step| match step {
+                Undo::RestoreFile { path, after, .. } => {
+                    // Without its Caddyfile, Caddy has nothing to reload.
+                    *path == config && (!is_caddy || after.is_some())
+                }
+                Undo::ClearDir { path, .. } => *path == dir,
+                _ => false,
+            });
+            // Failed since the bootstrap, perhaps because of it.
+            let broken = state.active == "failed"
+                && manifest
+                    .has(|entry| matches!(entry, Entry::UnitRestart { unit: of } if of == unit));
+            if changes && (state.is_active() || broken) {
+                reread = Some(if is_caddy {
+                    Undo::ReloadUnit { unit }
+                } else {
+                    Undo::RestartUnit { unit }
+                });
+            }
         }
+        if state.enabled
+            && manifest.has(|entry| matches!(entry, Entry::UnitEnable { unit: of } if of == unit))
+        {
+            self.steps.push(Undo::DisableUnit { unit });
+        }
+        reread
     }
 }
 
@@ -371,10 +424,19 @@ pub async fn teardown(host: &Host, plan: &TeardownPlan) -> Result<()> {
     if let Some(blocker) = plan.blockers.first() {
         return Err(blocker.clone());
     }
+    // One service that does not take the old configuration must not keep the other from it: a
+    // second run would not know any more that it has to.
+    let mut failure = None;
     for step in &plan.steps {
-        execute(host, step).await?;
+        match execute(host, step).await {
+            Ok(()) => {}
+            Err(error) if matches!(step, Undo::RestartUnit { .. } | Undo::ReloadUnit { .. }) => {
+                failure.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 async fn execute(host: &Host, step: &Undo) -> Result<()> {
@@ -383,6 +445,7 @@ async fn execute(host: &Host, step: &Undo) -> Result<()> {
         Undo::StopUnit { unit } => host.units.stop(unit).await?,
         Undo::DisableUnit { unit } => host.units.disable(unit).await?,
         Undo::RestartUnit { unit } => host.units.restart(unit).await?,
+        Undo::ReloadUnit { unit } => host.units.reload(unit).await?,
         Undo::RestoreFile {
             path,
             before,
@@ -446,12 +509,16 @@ async fn execute(host: &Host, step: &Undo) -> Result<()> {
 
 fn forget(host: &Host, record: Record) -> Result<()> {
     let manifest = record.load()?;
-    let conf = ConfFile::read(host)?.contents;
-    // The backup is needed no more once the file is the original again.
-    let obsolete = manifest
-        .as_ref()
-        .and_then(Manifest::append)
-        .filter(|append| append.sha256_before == conf.as_deref().map(sha256_hex))
-        .and_then(|append| append.backup.as_deref());
-    record.forget(&host.paths, obsolete)
+    // A backup is needed no more once the file is the original again.
+    let mut obsolete = Vec::new();
+    for path in EDITED {
+        let Some(append) = manifest.as_ref().and_then(|found| found.append(path)) else {
+            continue;
+        };
+        let now = ConfFile::read(host, path)?.contents;
+        if append.sha256_before == now.as_deref().map(sha256_hex) {
+            obsolete.extend(append.backup.as_deref());
+        }
+    }
+    record.forget(&host.paths, &obsolete)
 }

@@ -31,6 +31,8 @@ pub struct Inspection {
     pub resolv_conf: Option<PathBuf>,
     /// `None` if there is no Caddyfile.
     pub caddy_admin: Option<CaddyAdmin>,
+    /// Who listens on port 80 or 443, which Caddy needs.
+    pub web_ports: Vec<(u16, Vec<PortHolder>)>,
     /// Names of the interfaces that can provide the Advertised Address.
     pub interfaces: Vec<String>,
     /// Lines of the administrator's dnsmasq configuration that already deal with a managed Zone.
@@ -42,6 +44,8 @@ pub struct Inspection {
     pub(super) dnsmasq_conf: ConfFile,
     /// Whether dnsmasq reads the live drop-in already.
     pub(super) included: bool,
+    /// The user's Caddyfile. It only matters where Caddy is installed.
+    pub(super) caddyfile: Result<ConfFile>,
 }
 
 /// An option in the administrator's dnsmasq configuration that the drop-in cannot live with.
@@ -92,7 +96,7 @@ pub struct Mention {
     pub text: String,
 }
 
-/// `/etc/dnsmasq.conf` as it is now.
+/// A file of the administrator that bootstrap adds a line to, as it is now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ConfFile {
     /// `None` if there is no such file.
@@ -102,13 +106,13 @@ pub(super) struct ConfFile {
 }
 
 impl ConfFile {
-    pub fn read(host: &Host) -> Result<Self> {
-        let path = host.path(Target::DnsmasqConf);
+    pub fn read(host: &Host, target: Target) -> Result<Self> {
+        let path = host.path(target);
         let contents = match fs::read(&path) {
             Ok(contents) => Some(contents),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => {
-                let operation = format!("cannot read {}", Target::DnsmasqConf);
+                let operation = format!("cannot read {target}");
                 return Err(DaemonError::io(operation, &error));
             }
         };
@@ -130,7 +134,7 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         ));
     }
     let zones: Vec<_> = config.zones.iter().map(|zone| &zone.name).collect();
-    let dnsmasq_conf = ConfFile::read(host)?;
+    let dnsmasq_conf = ConfFile::read(host, Target::DnsmasqConf)?;
     let contents = dnsmasq_conf.contents.as_deref().unwrap_or_default();
     let includes = Includes::find(&host.paths, contents);
     if includes.total() > 1 {
@@ -164,6 +168,17 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         warnings.push(format!("cannot find out who uses port 53: {error}"));
         Vec::new()
     });
+    let web_ports = [80, 443]
+        .into_iter()
+        .map(|port| {
+            let holders =
+                port_owner::holders(&host.paths.host("/proc"), port).unwrap_or_else(|error| {
+                    warnings.push(format!("cannot find out who uses port {port}: {error}"));
+                    Vec::new()
+                });
+            (port, holders)
+        })
+        .collect::<Vec<_>>();
     let snapshot = NetworkSnapshot::capture().await.unwrap_or_else(|error| {
         warnings.push(error.message);
         NetworkSnapshot::default()
@@ -175,6 +190,14 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
     let dnsmasq_runs = unit_states.iter().any(|(unit, state)| {
         *unit == units::DNSMASQ && state.as_ref().is_ok_and(UnitState::is_active)
     });
+    let caddy_runs = unit_states.iter().any(|(unit, state)| {
+        *unit == units::CADDY && state.as_ref().is_ok_and(UnitState::is_active)
+    });
+    warnings.extend(
+        web_ports
+            .iter()
+            .filter_map(|(port, holders)| web_port_warning(*port, holders, caddy_runs)),
+    );
     let address = select(&snapshot, &config.network).address;
     warnings.extend(port_53::start_warning(
         &holders,
@@ -191,12 +214,37 @@ pub async fn inspect(host: &Host) -> Result<Inspection> {
         caddy_admin: fs::read_to_string(host.paths.host("/etc/caddy/Caddyfile"))
             .ok()
             .map(|text| caddy_admin(&text)),
+        web_ports,
         interfaces,
         mentions: find_mentions(&host.paths, &files, &zones),
         conflicts: find_conflicts(&files),
         warnings,
         dnsmasq_conf,
         included,
+        caddyfile: ConfFile::read(host, Target::Caddyfile),
+    })
+}
+
+/// Warns if something else than Caddy listens on one of its ports.
+fn web_port_warning(port: u16, holders: &[PortHolder], caddy_runs: bool) -> Option<String> {
+    let foreign: Vec<_> = holders
+        .iter()
+        .filter(|holder| {
+            // While Caddy runs, it is probably what cannot be seen.
+            let is_caddy = holder.processes.is_empty()
+                || holder
+                    .processes
+                    .iter()
+                    .any(|process| process.name.trim() == "caddy");
+            !(caddy_runs && is_caddy)
+        })
+        .collect();
+    (!foreign.is_empty()).then(|| {
+        format!(
+            "port {port} is held by {}, which keeps Caddy from serving Routes: stop that service \
+             or move it to another port",
+            port_53::list(&foreign)
+        )
     })
 }
 

@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "created_at": "2026-12-25T15:29:49Z",
+  "complete": true,
+  "changes": [
+    {
+      "kind": "ensure-dir",
+      "path": "/var/lib/dns-manager",
+      "owner": "dns-manager",
+      "mode": "0751"
+    },
+    {
+      "kind": "ensure-dir",
+      "path": "/etc/dnsmasq.d",
+      "owner": "root",
+      "mode": "0755"
+    },
+    {
+      "kind": "ensure-dir",
+      "path": "/etc/dnsmasq.d/dns-manager",
+      "owner": "dns-manager",
+      "mode": "0755"
+    },
+    {
+      "kind": "create-file",
+      "path": "/etc/dnsmasq.d/dns-manager/dns-manager.conf",
+      "sha256": "e97e0a73e7957a062f0776af6656da7227fca081474bd562af70b88f47dd3295"
+    },
+    {
+      "kind": "append-line",
+      "path": "/etc/dnsmasq.conf",
+      "marker": "# managed by dns-manager",
+      "backup": "backups/1798212589/etc/dnsmasq.conf",
+      "sha256_before": "da72aac7b9df4af8dedb3da3a0f8e3918718615e58e32921fbcc97ffb5becb0a",
+      "sha256_after": "1ddea95b8ecd1300fd74d70497ebcb9ac7ac0513dd6ae172c5d79aa946036ad7"
+    },
+    {
+      "kind": "unit-enable",
+      "unit": "dnsmasq.service"
+    },
+    {
+      "kind": "unit-start",
+      "unit": "dnsmasq.service"
+    }
+  ]
+}

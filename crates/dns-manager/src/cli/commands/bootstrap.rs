@@ -24,10 +24,13 @@ async fn bootstrap(args: &ChangeArgs) -> Result<ExitCode> {
     let plan = bootstrap::plan(&host, &inspection)?;
 
     let mut text = describe_host(&inspection);
+    for note in &plan.notes {
+        let _ = writeln!(text, "{note}");
+    }
     text.push('\n');
     if plan.changes.is_empty() && plan.blockers.is_empty() {
         text.push_str("This host is prepared. Nothing to change.");
-        text.push_str(&next_steps(&host.paths, &inspection));
+        text.push_str(&next_steps(&host.paths, &inspection, false));
         return Ok(output::result(&text));
     }
     changes::describe(&mut text, &plan.changes, Change::diff);
@@ -37,21 +40,27 @@ async fn bootstrap(args: &ChangeArgs) -> Result<ExitCode> {
     bootstrap::apply(&host, &plan).await?;
     Ok(output::result(&format!(
         "\nThis host is prepared. `sudo dns-manager teardown` reverses the changes.{}",
-        next_steps(&host.paths, &inspection)
+        next_steps(&host.paths, &inspection, plan.changes_caddy())
     )))
 }
 
-fn next_steps(paths: &Paths, inspection: &Inspection) -> String {
+fn next_steps(paths: &Paths, inspection: &Inspection, changed_caddy: bool) -> String {
     let daemon = inspection.units.iter().find(|(unit, _)| *unit == DAEMON);
     let daemon = daemon.and_then(|(_, state)| state.as_ref().ok());
-    describe_next_steps(&paths.config_file, &inspection.config, daemon)
+    describe_next_steps(
+        &paths.config_file,
+        &inspection.config,
+        daemon,
+        changed_caddy,
+    )
 }
 
-/// What is left to do until the daemon serves a zone. Bootstrap prepares dnsmasq only.
+/// What is left to do until the daemon serves a zone.
 fn describe_next_steps(
     file: &Path,
     config: &std::result::Result<Config, ConfigError>,
     daemon: Option<&UnitState>,
+    changed_caddy: bool,
 ) -> String {
     let file = file.display();
     let mut steps = Vec::new();
@@ -70,7 +79,13 @@ fn describe_next_steps(
         steps.push(format!("add a `[[zones]]` entry to {file}"));
     }
     if let Some(daemon) = daemon.filter(|daemon| daemon.is_installed()) {
-        if daemon.is_active() && !steps.is_empty() {
+        if daemon.is_active() && changed_caddy {
+            // A restart reads the configuration as well.
+            steps.push(
+                "run `sudo systemctl restart dns-manager`, so that it can write the Caddy file"
+                    .into(),
+            );
+        } else if daemon.is_active() && !steps.is_empty() {
             steps.push("run `sudo dns-manager reload`".into());
         }
         if !daemon.is_active() || !daemon.enabled {
@@ -142,6 +157,15 @@ fn describe_host(inspection: &Inspection) -> String {
         };
         row("caddy admin", &format!("{}, {reach}", admin.address));
     }
+    for (port, holders) in &inspection.web_ports {
+        let name = format!("port {port}");
+        if holders.is_empty() {
+            row(&name, "free");
+        }
+        for holder in holders {
+            row(&name, &holder.to_string());
+        }
+    }
     match inspection.interfaces.as_slice() {
         [] => row("interfaces", "none that is up"),
         names => row("interfaces", &names.join(", ")),
@@ -178,7 +202,7 @@ mod tests {
             active: active.into(),
             enabled,
         };
-        describe_next_steps(Path::new("/c.toml"), config, Some(&daemon))
+        describe_next_steps(Path::new("/c.toml"), config, Some(&daemon), false)
     }
 
     #[test]
@@ -203,6 +227,26 @@ mod tests {
             format!("\n\nNext:\n  1. {add}\n  2. run `sudo dns-manager reload`")
         );
         assert_eq!(next(&empty, missing), format!("\n\nNext:\n  1. {add}"));
+    }
+
+    #[test]
+    fn a_running_daemon_is_restarted_after_caddy_was_prepared() {
+        let running = UnitState {
+            load: "loaded".into(),
+            active: "active".into(),
+            enabled: true,
+        };
+        let zone = parse("[[zones]]\nname = \"a.test\"\n");
+        let text = describe_next_steps(Path::new("/c.toml"), &zone, Some(&running), true);
+        assert!(
+            text.contains("sudo systemctl restart dns-manager"),
+            "{text}"
+        );
+        let text = describe_next_steps(Path::new("/c.toml"), &parse(""), Some(&running), true);
+        assert!(
+            text.contains("restart") && !text.contains("reload"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -14,7 +14,10 @@ use crate::paths::Paths;
 use crate::service::units;
 use crate::time::Timestamp;
 
-const VERSION: u32 = 1;
+/// Version 2 tells the entries of the two services apart, by unit and by path.
+const VERSION: u32 = 2;
+/// Written by Milestone 1, which knew dnsmasq only. It reads the same way.
+const OLDEST_VERSION: u32 = 1;
 const FILE: &str = "manifest.json";
 const BACKUPS: &str = "backups";
 
@@ -56,6 +59,10 @@ pub(super) enum Entry {
     UnitRestart {
         unit: String,
     },
+    /// The unit was active before, and read the new configuration through a reload.
+    UnitReload {
+        unit: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,11 +99,15 @@ impl Manifest {
                 Entry::AppendLine(AppendLine { path: b, .. }),
             )
             | (Entry::CreateFile { path: a, .. }, Entry::CreateFile { path: b, .. }) => a == b,
-            (Entry::UnitEnable { .. }, Entry::UnitEnable { .. }) => true,
+            (Entry::UnitEnable { unit: a }, Entry::UnitEnable { unit: b }) => a == b,
             (
-                Entry::UnitStart { .. } | Entry::UnitRestart { .. },
-                Entry::UnitStart { .. } | Entry::UnitRestart { .. },
-            ) => true,
+                Entry::UnitStart { unit: a }
+                | Entry::UnitRestart { unit: a }
+                | Entry::UnitReload { unit: a },
+                Entry::UnitStart { unit: b }
+                | Entry::UnitRestart { unit: b }
+                | Entry::UnitReload { unit: b },
+            ) => a == b,
             _ => false,
         });
         if !known {
@@ -104,16 +115,17 @@ impl Manifest {
         }
     }
 
-    pub fn append(&self) -> Option<&AppendLine> {
+    /// The line added to `target`.
+    pub fn append(&self, target: Target) -> Option<&AppendLine> {
         self.changes.iter().find_map(|entry| match entry {
-            Entry::AppendLine(append) => Some(append),
+            Entry::AppendLine(append) if append.path == target => Some(append),
             _ => None,
         })
     }
 
-    pub fn forget_append(&mut self) {
+    pub fn forget_append(&mut self, target: Target) {
         self.changes
-            .retain(|entry| !matches!(entry, Entry::AppendLine(_)));
+            .retain(|entry| !matches!(entry, Entry::AppendLine(append) if append.path == target));
     }
 
     /// Whether bootstrap created the directory.
@@ -137,20 +149,25 @@ impl Manifest {
 
     /// Fails if an entry is one that bootstrap never writes.
     fn check(&self) -> std::result::Result<(), String> {
-        if self.version != VERSION {
+        if !(OLDEST_VERSION..=VERSION).contains(&self.version) {
             return Err(format!("version {} is not supported", self.version));
         }
         for entry in &self.changes {
             let expected = match entry {
                 Entry::EnsureDir { path, .. } => path.is_dir(),
                 Entry::AppendLine(append) => {
-                    append.path == Target::DnsmasqConf
-                        && append.backup.as_deref().is_none_or(is_backup_path)
+                    matches!(append.path, Target::DnsmasqConf | Target::Caddyfile)
+                        && append
+                            .backup
+                            .as_deref()
+                            .is_none_or(|backup| is_backup_path(backup, append.path))
                 }
                 Entry::CreateFile { path, .. } => *path == Target::DropIn,
-                Entry::UnitEnable { unit }
-                | Entry::UnitStart { unit }
-                | Entry::UnitRestart { unit } => unit == units::DNSMASQ,
+                Entry::UnitEnable { unit } | Entry::UnitStart { unit } => {
+                    unit == units::DNSMASQ || unit == units::CADDY
+                }
+                Entry::UnitRestart { unit } => unit == units::DNSMASQ,
+                Entry::UnitReload { unit } => unit == units::CADDY,
             };
             if !expected {
                 return Err(format!("unexpected change {entry:?}"));
@@ -194,7 +211,12 @@ impl Record {
         };
         let manifest = serde_json::from_slice::<Manifest>(&text)
             .map_err(|error| error.to_string())
-            .and_then(|manifest| manifest.check().map(|()| manifest));
+            .and_then(|manifest| manifest.check().map(|()| manifest))
+            // Saved again, it is in the current form.
+            .map(|manifest| Manifest {
+                version: VERSION,
+                ..manifest
+            });
         manifest.map(Some).map_err(|problem| {
             DaemonError::new(
                 ErrorCode::ApplyFailed,
@@ -251,12 +273,13 @@ impl Record {
         Ok(contents.filter(|contents| sha256_hex(contents) == sha256))
     }
 
-    /// Deletes the manifest, and with it the backup that is not needed any more. Other backups
+    /// Deletes the manifest, and with it the backups that are not needed any more. Other backups
     /// stay.
-    pub fn forget(self, paths: &Paths, obsolete_backup: Option<&str>) -> Result<()> {
-        if let Some(path) = obsolete_backup
-            && let Some(dirs) = self.open_backup_dirs(path)?
-        {
+    pub fn forget(self, paths: &Paths, obsolete_backups: &[&str]) -> Result<()> {
+        for path in obsolete_backups {
+            let Some(dirs) = self.open_backup_dirs(path)? else {
+                continue;
+            };
             let (names, file) = split(path);
             if let Some(dir) = dirs.last() {
                 dir.remove_file(file)?;
@@ -300,9 +323,9 @@ fn split(path: &str) -> (Vec<&str>, &str) {
 }
 
 /// Whether this is a path that [`Record::back_up`] returns.
-fn is_backup_path(path: &str) -> bool {
+fn is_backup_path(path: &str, target: Target) -> bool {
     path.strip_prefix(BACKUPS)
         .and_then(|path| path.strip_prefix('/'))
-        .and_then(|path| path.strip_suffix(Target::DnsmasqConf.as_str()))
+        .and_then(|path| path.strip_suffix(target.as_str()))
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
