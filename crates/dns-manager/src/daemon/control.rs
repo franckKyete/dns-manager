@@ -383,9 +383,10 @@ fn http_status(code: ErrorCode) -> StatusCode {
         ErrorCode::InvalidRequest | ErrorCode::InvalidHostname => StatusCode::BAD_REQUEST,
         ErrorCode::Forbidden | ErrorCode::UpstreamForbidden => StatusCode::FORBIDDEN,
         ErrorCode::NotFound | ErrorCode::ZoneNotManaged => StatusCode::NOT_FOUND,
-        ErrorCode::AlreadyRunning | ErrorCode::NameTaken | ErrorCode::NameReserved => {
-            StatusCode::CONFLICT
-        }
+        ErrorCode::AlreadyRunning
+        | ErrorCode::NameTaken
+        | ErrorCode::NameReserved
+        | ErrorCode::SiteConflict => StatusCode::CONFLICT,
         ErrorCode::InvalidConfig => StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::DaemonUnreachable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,

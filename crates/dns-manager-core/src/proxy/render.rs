@@ -4,11 +4,12 @@
 //! is parsed into one here. The state file could have been edited by hand, so a Route that does not
 //! parse is left out, not written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
 use sha2::{Digest, Sha256};
 
+use super::collisions::UserSites;
 use crate::domain::hostname::Hostname;
 use crate::domain::route::Route;
 use crate::domain::upstream::{HostHeader, Scheme, UpstreamHost};
@@ -36,6 +37,8 @@ pub struct CaddyFile {
     pub blocks: BTreeMap<Hostname, String>,
     /// The Routes of the Desired State that are not in the file, with the reason of each.
     pub left_out: LeftOut,
+    /// The Zones whose page for unknown names a `*.<zone>` site of the user replaces.
+    pub replaced_pages: BTreeSet<Hostname>,
 }
 
 impl From<CaddyFile> for Rendered {
@@ -50,11 +53,17 @@ impl From<CaddyFile> for Rendered {
 /// The complete file for the Routes and Zones of `desired`, sorted by hostname. Equal inputs give
 /// identical bytes.
 pub fn render(desired: &DesiredState) -> CaddyFile {
+    render_beside(desired, &UserSites::default())
+}
+
+/// Like [`render`], but leaving out what would collide with the user's own sites, which win.
+pub fn render_beside(desired: &DesiredState, user: &UserSites) -> CaddyFile {
     let mut blocks = BTreeMap::new();
     let mut left_out = LeftOut::new();
     for (hostname, route) in &desired.routes {
         // The one place where a Route is left out.
-        match Served::new(hostname, route, desired) {
+        match Served::new(hostname, route, desired).and_then(|served| served.beside(hostname, user))
+        {
             Ok(served) => {
                 blocks.insert(hostname.clone(), served.block(hostname));
             }
@@ -69,13 +78,17 @@ pub fn render(desired: &DesiredState) -> CaddyFile {
         .iter()
         .map(|(hostname, block)| ((hostname, false), block.clone()))
         .collect();
+    let mut replaced_pages = BTreeSet::new();
     for (zone, tls) in &desired.zones {
         // A left out Route does not replace anything, so its name still has a page.
         let route = desired
             .routes
             .get(zone)
             .filter(|_| blocks.contains_key(zone));
-        if let Some(block) = zone_block(zone, *tls, route) {
+        if user.serves(&format!("*.{zone}"), *tls) {
+            replaced_pages.insert(zone.clone());
+        }
+        if let Some(block) = zone_block(zone, *tls, route, user) {
             sites.insert((zone, true), block);
         }
     }
@@ -93,6 +106,7 @@ pub fn render(desired: &DesiredState) -> CaddyFile {
         artifact: Artifact::new(format!("{HEADER}\n{proof}{sites}")),
         blocks,
         left_out,
+        replaced_pages,
     }
 }
 
@@ -163,6 +177,14 @@ impl Served {
         })
     }
 
+    /// `site-conflict` if the user's Caddyfile already serves one of the addresses.
+    fn beside(self, hostname: &Hostname, user: &UserSites) -> Result<Self> {
+        match user.conflict(hostname, self.tls, self.wildcard) {
+            Some(error) => Err(error),
+            None => Ok(self),
+        }
+    }
+
     fn block(&self, hostname: &Hostname) -> String {
         let mut addresses = vec![hostname.to_string()];
         if self.wildcard {
@@ -220,9 +242,14 @@ impl Served {
     }
 }
 
-/// The site with the "no such route" page, or `None` if Routes have taken all its names. `route` is
-/// the Route on the Zone's own name, if one is served.
-fn zone_block(zone: &Hostname, tls: TlsMode, route: Option<&Route>) -> Option<String> {
+/// The site with the "no such route" page, or `None` if Routes and the user's sites have taken all
+/// its names. `route` is the Route on the Zone's own name, if one is served.
+fn zone_block(
+    zone: &Hostname,
+    tls: TlsMode,
+    route: Option<&Route>,
+    user: &UserSites,
+) -> Option<String> {
     let mut addresses = Vec::new();
     if route.is_none() && zone.as_str() != PROOF_HOST {
         addresses.push(zone.to_string());
@@ -230,6 +257,7 @@ fn zone_block(zone: &Hostname, tls: TlsMode, route: Option<&Route>) -> Option<St
     if !route.is_some_and(|route| route.options.wildcard) {
         addresses.push(format!("*.{zone}"));
     }
+    addresses.retain(|address| !user.serves(address, tls));
     if addresses.is_empty() {
         return None;
     }

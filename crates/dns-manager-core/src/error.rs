@@ -26,6 +26,8 @@ pub enum ErrorCode {
     NameTaken,
     /// The hostname is a Reserved Host.
     NameReserved,
+    /// The user's own Caddyfile serves the hostname.
+    SiteConflict,
     /// The Upstream is outside the ranges a caller may use.
     UpstreamForbidden,
     /// The caller lacks the required role.
@@ -56,6 +58,7 @@ impl ErrorCode {
             Self::AlreadyRunning
             | Self::NameTaken
             | Self::NameReserved
+            | Self::SiteConflict
             | Self::UpstreamForbidden
             | Self::Forbidden => ExitCategory::Conflict,
             Self::NotFound | Self::ZoneNotManaged => ExitCategory::NotFound,
@@ -74,6 +77,7 @@ impl ErrorCode {
             Self::AlreadyRunning => "already-running",
             Self::NameTaken => "name-taken",
             Self::NameReserved => "name-reserved",
+            Self::SiteConflict => "site-conflict",
             Self::UpstreamForbidden => "upstream-forbidden",
             Self::Forbidden => "forbidden",
             Self::NotFound => "not-found",
@@ -163,6 +167,7 @@ mod tests {
             (ErrorCode::AlreadyRunning, 3),
             (ErrorCode::NameTaken, 3),
             (ErrorCode::NameReserved, 3),
+            (ErrorCode::SiteConflict, 3),
             (ErrorCode::UpstreamForbidden, 3),
             (ErrorCode::Forbidden, 3),
             (ErrorCode::NotFound, 4),
