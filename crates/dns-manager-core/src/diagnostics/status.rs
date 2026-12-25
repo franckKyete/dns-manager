@@ -178,6 +178,8 @@ pub enum ApplyResult {
     Failed,
     /// Failed, and the previous configuration is live again.
     RolledBack,
+    /// The host is not set up for the subsystem, so there is nothing to apply.
+    NotSetUp,
     /// A value from a newer daemon. Never produced, only read.
     #[serde(other)]
     Unknown,
@@ -384,6 +386,17 @@ impl StatusFacts {
         status.artifact_hash = Some(artifact_hash.into());
         status.last_result = Some(ApplyResult::Applied);
         status.last_error = None;
+    }
+
+    /// Records that the host is not set up for `subsystem`, which therefore has nothing left to do
+    /// for `revision`. It has no artifact, and its unit is of no concern.
+    pub fn record_not_set_up(&mut self, subsystem: SubsystemId, revision: u64) {
+        let status = self.subsystems.get_mut(subsystem);
+        status.applied_revision = Some(revision);
+        status.artifact_hash = None;
+        status.last_result = Some(ApplyResult::NotSetUp);
+        status.last_error = None;
+        status.unit_state = None;
     }
 
     /// Records a failed apply. The applied revision stays what it was.

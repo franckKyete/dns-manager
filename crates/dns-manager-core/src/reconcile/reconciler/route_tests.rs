@@ -106,6 +106,7 @@ impl Subsystem for Fake {
         Ok(Rendered {
             artifact: Artifact::new(text),
             left_out,
+            not_set_up: None,
         })
     }
     async fn is_proven(&self) -> Result<bool> {
@@ -127,6 +128,8 @@ impl Subsystem for Fake {
         Ok(())
     }
     async fn apply(&self) -> Result<()> {
+        // A service that refuses every reload, whatever the artifact.
+        self.step("reload")?;
         let live = self.live.lock().unwrap().clone();
         // Only the artifact that is not the last known good one fails to load.
         if live == *self.good.lock().unwrap() {
@@ -136,7 +139,7 @@ impl Subsystem for Fake {
         }
     }
     async fn verify(&self, _: &Artifact) -> Result<()> {
-        Ok(())
+        self.step("verify")
     }
     async fn commit(&self, artifact: &Artifact) -> Result<()> {
         artifact
@@ -277,6 +280,45 @@ fn route(port: u16, revision: u64) -> Route {
         "created_at": "2026-12-23T15:00:00Z", "updated_at": "2026-12-23T15:00:00Z"
     });
     serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_audit_that_finds_the_routes_unserved_stops_reporting_them_as_applied() {
+    let mut daemon = Daemon::start().await;
+    daemon.set_routes(&[("api.a.test", 3000)]).await;
+    daemon.run_for(1000).await;
+    assert!(daemon.route("api.a.test").applied);
+
+    // The unit is active, the file is the last good one, and yet Caddy does not serve it.
+    daemon.proxy.fail(Some("verify"));
+    daemon.reconciler.lanes.audit(Instant::now());
+    daemon.run_for(2000).await;
+
+    let route = daemon.route("api.a.test");
+    assert!(!route.applied);
+    assert_eq!(route.state, RouteState::Failed);
+
+    daemon.proxy.fail(None);
+    daemon.run_for(600_000).await;
+    assert!(daemon.route("api.a.test").applied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_refuses_every_reload_keeps_its_live_routes() {
+    let mut daemon = Daemon::start().await;
+    daemon.set_routes(&[("api.a.test", 3000)]).await;
+    daemon.run_for(1000).await;
+
+    // As with a broken Caddyfile of the user: neither the new file nor the old one loads, and
+    // Caddy goes on serving what it accepted last.
+    daemon.proxy.fail(Some("reload"));
+    daemon
+        .set_routes(&[("api.a.test", 3000), ("web.a.test", 3001)])
+        .await;
+    daemon.run_for(2000).await;
+
+    assert!(daemon.route("api.a.test").applied);
+    assert_eq!(daemon.route("web.a.test").state, RouteState::Failed);
 }
 
 #[tokio::test(start_paused = true)]

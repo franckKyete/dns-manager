@@ -49,6 +49,7 @@ impl From<CaddyFile> for Rendered {
         Self {
             artifact: file.artifact,
             left_out: file.left_out,
+            not_set_up: None,
         }
     }
 }

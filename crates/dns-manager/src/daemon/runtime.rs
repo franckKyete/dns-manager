@@ -13,6 +13,9 @@ use dns_manager_core::dns::verify::Verifier;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::EventBus;
 use dns_manager_core::paths::Paths;
+use dns_manager_core::proxy::adapt::CaddyAdapt;
+use dns_manager_core::proxy::apply::ProxyManager;
+use dns_manager_core::proxy::proof::Proof;
 use dns_manager_core::reconcile::{KernelNetwork, Reconciler, Setup};
 use dns_manager_core::service::systemd::SystemdUnits;
 use dns_manager_core::state::{InstanceLock, StateError, StateStore};
@@ -101,13 +104,19 @@ async fn serve(paths: Paths, config: Config, mut signals: Signals, log: &LogHand
         SyntaxCheck::new(limit),
         Verifier::new(limit),
     );
+    let proxy = ProxyManager::new(
+        paths.clone(),
+        units.clone(),
+        Arc::new(CaddyAdapt::new(limit)),
+        Proof::new(limit),
+    );
     let network = Arc::new(KernelNetwork);
     let reconciler = Reconciler::new(Setup {
         version: env!("CARGO_PKG_VERSION").into(),
         config,
         store,
         loaded,
-        subsystems: vec![Arc::new(dns)],
+        subsystems: vec![Arc::new(dns), Arc::new(proxy)],
         units: units.clone(),
         network: network.clone(),
         events: EventBus::default(),
