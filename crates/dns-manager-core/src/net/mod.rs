@@ -4,6 +4,7 @@
 //! address without any I/O, so the policy can be tested on plain data.
 
 mod classify;
+pub mod listening;
 mod selector;
 mod snapshot;
 

@@ -25,6 +25,7 @@ clap_complete = "4.6.12"
 dns-manager-core = { version = "0.1.0", path = "../dns-manager-core" }
 futures = "0.3.34"
 http-body-util = "0.1.5"
+humantime = "2.3.0"
 hyper = { version = "1.13.1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 rustix = { version = "1.1.7", features = ["fs", "process", "system"] }
@@ -39,6 +40,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+async-trait = "0.1.92"
 hickory-resolver = "0.26.4"
 predicates = "3.1.4"
 rustix = { version = "1.1.7", features = ["thread"] }

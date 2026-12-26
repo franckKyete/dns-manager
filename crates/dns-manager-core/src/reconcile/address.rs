@@ -1,20 +1,26 @@
 //! Watching the network, and when a different Advertised Address counts.
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 
 use crate::config::NetworkConfig;
 use crate::diagnostics::status::AddressFacts;
-use crate::error::Result;
-use crate::net::{NetworkSnapshot, Selection, select};
+use crate::error::{DaemonError, ErrorCode, Result};
+use crate::net::{NetworkSnapshot, Selection, listening, select};
 
 /// Where the Reconciler gets its network facts from.
 #[async_trait]
 pub trait NetworkSource: Send + Sync {
     async fn capture(&self) -> Result<NetworkSnapshot>;
+
+    /// The TCP ports that something on this host listens on.
+    async fn listening_ports(&self) -> Result<BTreeSet<u16>>;
 }
 
 /// The network state of this machine.
@@ -25,6 +31,16 @@ pub struct KernelNetwork;
 impl NetworkSource for KernelNetwork {
     async fn capture(&self) -> Result<NetworkSnapshot> {
         NetworkSnapshot::capture().await
+    }
+
+    async fn listening_ports(&self) -> Result<BTreeSet<u16>> {
+        let read = spawn_blocking(|| listening::tcp_ports(Path::new("/proc"))).await;
+        let failed = |problem: &dyn std::fmt::Display| {
+            let message = format!("cannot see which ports are in use: {problem}");
+            DaemonError::new(ErrorCode::Internal, message)
+        };
+        read.map_err(|error| failed(&error))?
+            .map_err(|error| failed(&error))
     }
 }
 

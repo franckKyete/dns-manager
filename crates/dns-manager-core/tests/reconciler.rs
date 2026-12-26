@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dns_manager_core::config::{self, Config};
+use dns_manager_core::config::{self, Config, NetworkConfig};
 use dns_manager_core::diagnostics::status::{
     ApplyResult, DaemonState, StatusSnapshot, WarningId, ZoneDnsState,
 };
@@ -15,7 +15,7 @@ use dns_manager_core::domain::node::NodeState;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
 use dns_manager_core::events::{Delivery, Event, EventBus, EventStream, SubsystemId};
 use dns_manager_core::net::{AddressInfo, DefaultRoute, LinkInfo, NetworkSnapshot};
-use dns_manager_core::reconcile::pipeline::{Artifact, DesiredState, Subsystem};
+use dns_manager_core::reconcile::pipeline::{Artifact, DesiredState, Rendered, Subsystem};
 use dns_manager_core::reconcile::{NetworkSource, Reconciler, ReconcilerHandle, Setup};
 use dns_manager_core::service::testing::FakeUnits;
 use dns_manager_core::service::traits::UnitState;
@@ -107,12 +107,20 @@ impl Subsystem for Fake {
     fn id(&self) -> SubsystemId {
         SubsystemId::Dns
     }
-    async fn render(&self, desired: &DesiredState) -> Result<Artifact> {
+    fn input_changed(&self, before: &DesiredState, after: &DesiredState) -> bool {
+        before.advertised_address != after.advertised_address
+            || before.zones != after.zones
+            || before.dns != after.dns
+    }
+    fn min_interval(&self, network: &NetworkConfig) -> Duration {
+        network.min_apply_interval
+    }
+    async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
         let artifact = format!("{} {}", desired.advertised_address, desired.dns.record_ttl);
         let run = (self.started.elapsed(), artifact.clone());
         self.runs.lock().unwrap().push(run);
         assert!(!self.panics.load(Ordering::Relaxed), "told to panic");
-        self.step("render").map(|()| Artifact::new(artifact))
+        self.step("render").map(|()| Artifact::new(artifact).into())
     }
     async fn is_proven(&self) -> Result<bool> {
         Ok(self.live() == *self.good.lock().unwrap())
@@ -174,6 +182,10 @@ impl Network {
 impl NetworkSource for Network {
     async fn capture(&self) -> Result<NetworkSnapshot> {
         self.0.lock().unwrap().clone()
+    }
+
+    async fn listening_ports(&self) -> Result<std::collections::BTreeSet<u16>> {
+        Ok(std::collections::BTreeSet::new())
     }
 }
 

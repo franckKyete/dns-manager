@@ -1,4 +1,5 @@
-//! Bootstrap and teardown on a temporary root, with fake units and a fake `dnsmasq --test`.
+//! Bootstrap and teardown on a temporary root, with fake units, a fake `dnsmasq --test`, and, unless
+//! a test says otherwise, a fake `caddy adapt`.
 //!
 //! The tests own the files, so this user stands in for both root and the daemon's user.
 
@@ -6,9 +7,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use dns_manager_core::accounts::Account;
 use dns_manager_core::bootstrap::{
     Change, Host, Plan, TeardownPlan, Undo, apply, inspect, plan, plan_teardown, teardown,
@@ -16,15 +18,59 @@ use dns_manager_core::bootstrap::{
 use dns_manager_core::dns::validate::SyntaxCheck;
 use dns_manager_core::error::{ErrorCode, Result};
 use dns_manager_core::paths::Paths;
+use dns_manager_core::proxy::adapt::{Adapt, AdaptError, CaddyAdapt, IMPORT_LINE};
 use dns_manager_core::service::testing::{FakeUnits, job_failed};
 use dns_manager_core::service::traits::{UnitAction, UnitController, UnitState};
-use dns_manager_core::service::units::{DAEMON, DNSMASQ};
+use dns_manager_core::service::units::{CADDY, DAEMON, DNSMASQ};
+use serde_json::json;
 
 const CONF: &str = "etc/dnsmasq.conf";
 const DROP_IN: &str = "etc/dnsmasq.d/dns-manager/dns-manager.conf";
 const MANIFEST: &str = "var/lib/dns-manager/bootstrap/manifest.json";
 const LINE: &str = "conf-dir=/etc/dnsmasq.d/dns-manager,*.conf # managed by dns-manager\n";
 const ORIGINAL: &str = "# Configuration file for dnsmasq.\n#port=5353\ncache-size=500\n";
+const CADDYFILE: &str = "etc/caddy/Caddyfile";
+const CADDY_DIR: &str = "etc/caddy/dns-manager";
+/// What Arch's package ships, without its comments.
+const SITES: &str = "{\n\tadmin \"unix//run/caddy/admin.socket\"\n}\n\n\
+http:// {\n\troot * /usr/share/caddy\n\tfile_server\n}\n\nimport /etc/caddy/conf.d/*\n";
+
+/// Stands in for `caddy adapt`: it serves the sites of the imported sample, unless a comment in the
+/// Caddyfile says otherwise.
+#[derive(Debug, Default)]
+struct FakeAdapt {
+    /// Each file it was given, with its mode.
+    seen: Mutex<Vec<(PathBuf, u32)>>,
+}
+
+#[async_trait]
+impl Adapt for FakeAdapt {
+    async fn adapt(&self, caddyfile: &Path) -> std::result::Result<Vec<u8>, AdaptError> {
+        let mode = fs::metadata(caddyfile).unwrap().mode() & 0o7777;
+        self.seen.lock().unwrap().push((caddyfile.into(), mode));
+        let text = fs::read_to_string(caddyfile).unwrap();
+        let imported = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("import /"))
+            .find_map(|path| fs::read_to_string(format!("/{path}")).ok());
+        if text.contains("# broken") || (imported.is_some() && text.contains("# breaks")) {
+            return Err(AdaptError::Rejected("exit status: 1".into()));
+        }
+        let hosts: Vec<_> = imported
+            .iter()
+            .filter(|_| !text.contains("# braceless"))
+            .filter_map(|site| site.strip_prefix("http://")?.split_once(' '))
+            .map(|(host, _)| host)
+            .collect();
+        Ok(
+            serde_json::to_vec(&json!({ "apps": { "http": { "servers": { "srv0": {
+                "listen": [":80"],
+                "routes": [{ "match": [{ "host": hosts }] }]
+            }}}}}))
+            .unwrap(),
+        )
+    }
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -58,6 +104,7 @@ impl Fixture {
             service_user: Some(me.clone()),
             admin: me,
             syntax_check: check("true"),
+            adapt: Arc::new(FakeAdapt::default()),
         };
         Self { root, units, host }
     }
@@ -204,7 +251,7 @@ async fn bootstrap_prepares_the_host_and_a_second_run_does_nothing() {
     assert_eq!(fixture.actions(), [UnitAction::Enable, UnitAction::Start]);
 
     let manifest = fixture.manifest();
-    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["version"], 2);
     assert_eq!(manifest["complete"], true);
     let kinds: Vec<_> = manifest["changes"]
         .as_array()
@@ -521,7 +568,7 @@ async fn a_manifest_cannot_name_other_locations() {
         ("\"dnsmasq.service\"", "\"sshd.service\""),
         ("\"backups/", "\"backups/../../"),
         ("\"backups/", "\"/etc/"),
-        ("\"version\": 1", "\"version\": 2"),
+        ("\"version\": 2", "\"version\": 3"),
     ] {
         let bad = good.replace(from, to);
         assert_ne!(bad, good, "{from}");
@@ -796,4 +843,531 @@ async fn only_the_administrator_can_apply() {
     ] {
         assert_eq!(result.unwrap_err().code, ErrorCode::Forbidden);
     }
+}
+
+/// A host with dnsmasq and Caddy installed, both inactive, and a Caddyfile of its own.
+fn with_caddy(units: FakeUnits) -> Fixture {
+    let fixture = Fixture::new(units);
+    fixture.write(CADDYFILE, SITES);
+    fs::set_permissions(fixture.path(CADDYFILE), fs::Permissions::from_mode(0o640)).unwrap();
+    fixture
+}
+
+fn both_stopped() -> Fixture {
+    with_caddy(FakeUnits::installed(&[DNSMASQ, CADDY]))
+}
+
+fn both_running() -> Fixture {
+    with_caddy(FakeUnits::running(&[DNSMASQ, CADDY]))
+}
+
+fn imported(original: &str) -> String {
+    format!("{original}{IMPORT_LINE}\n")
+}
+
+/// The files the daemon keeps in the Managed Directory of Caddy.
+fn write_caddy_files(fixture: &Fixture) {
+    for file in [
+        "dns-manager.caddy",
+        ".prev/dns-manager.caddy",
+        ".staging/dns-manager.caddy.1",
+        ".unproven",
+    ] {
+        fixture.write(&format!("{CADDY_DIR}/{file}"), "x");
+    }
+}
+
+async fn unit(fixture: &Fixture, name: &str) -> (bool, bool) {
+    let state = fixture.units.unit_state(name).await.unwrap();
+    (state.is_active(), state.enabled)
+}
+
+fn actions_on(fixture: &Fixture, unit: &str) -> Vec<UnitAction> {
+    let actions = fixture.units.actions().into_iter();
+    actions
+        .filter(|(_, of)| of == unit)
+        .map(|(action, _)| action)
+        .collect()
+}
+
+#[tokio::test]
+async fn both_services_are_prepared_and_teardown_undoes_what_was_done_to_each() {
+    let fixture = both_stopped();
+    let before = fixture.tree();
+    let plan = fixture.plan().await;
+    assert_eq!(fixture.tree(), before);
+    assert_eq!(plan.blockers, []);
+    assert!(plan.notes.is_empty() && plan.changes_caddy());
+    let steps: Vec<_> = plan.changes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        steps[4..],
+        [
+            "add one line to /etc/dnsmasq.conf, after a backup",
+            "directory /etc/caddy/dns-manager, owner me, mode 0755",
+            "add one line to /etc/caddy/Caddyfile, after a backup",
+            "enable dnsmasq.service, so that it starts at boot",
+            "start dnsmasq.service",
+            "enable caddy.service, so that it starts at boot",
+            "start caddy.service",
+        ]
+    );
+
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(fixture.read(CADDYFILE), imported(SITES));
+    let mode = |path| fs::metadata(fixture.path(path)).unwrap().mode() & 0o7777;
+    assert_eq!(mode(CADDYFILE), 0o640);
+    assert_eq!(mode(CADDY_DIR), 0o755);
+    let manifest = fixture.manifest();
+    let units: Vec<_> = manifest["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|change| Some((change["kind"].as_str()?, change.get("unit")?.as_str()?)))
+        .collect();
+    assert_eq!(
+        units,
+        [
+            ("unit-enable", DNSMASQ),
+            ("unit-start", DNSMASQ),
+            ("unit-enable", CADDY),
+            ("unit-start", CADDY),
+        ]
+    );
+
+    let tree = fixture.tree();
+    assert_eq!(fixture.plan().await.changes, []);
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(fixture.tree(), tree);
+
+    write_caddy_files(&fixture);
+    let plan = fixture.teardown().await;
+    assert_eq!(plan.warnings, [""; 0]);
+    assert_eq!(fixture.tree(), before);
+    assert_eq!(unit(&fixture, DNSMASQ).await, (false, false));
+    assert_eq!(unit(&fixture, CADDY).await, (false, false));
+    assert_eq!(fixture.teardown().await.steps, []);
+}
+
+#[tokio::test]
+async fn a_directory_of_caddy_that_the_daemon_may_not_enter_is_pointed_out() {
+    let mut fixture = both_running();
+    let dir = fixture.path("etc/caddy");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    // The fixture's daemon user owns everything here, so it is made a stranger.
+    let user = fixture.host.service_user.as_mut().unwrap();
+    (user.uid, user.gid) = (user.uid + 1, user.gid + 1);
+    let plan = fixture.plan().await;
+    let note = plan.notes.join("\n");
+    assert!(
+        note.contains("may not enter /etc/caddy (mode 0750)"),
+        "{note}"
+    );
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o751)).unwrap();
+    assert_eq!(fixture.plan().await.notes, [""; 0]);
+}
+
+#[tokio::test]
+async fn a_running_caddy_is_only_ever_reloaded() {
+    let fixture = both_running();
+    let before = fixture.tree();
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(actions_on(&fixture, CADDY), [UnitAction::Reload]);
+
+    let plan = fixture.teardown().await;
+    assert_eq!(plan.steps.last(), Some(&Undo::ReloadUnit { unit: CADDY }));
+    assert_eq!(actions_on(&fixture, CADDY), [UnitAction::Reload; 2]);
+    assert_eq!(unit(&fixture, CADDY).await, (true, true));
+    assert_eq!(fixture.tree(), before);
+}
+
+#[tokio::test]
+async fn a_host_prepared_by_milestone_1_only_gets_the_caddy_part() {
+    let fixture = both_running();
+    let original = fixture.tree();
+    // What Milestone 1 left there: its files, and the manifest it wrote, byte for byte.
+    let manifest = include_str!("fixtures/manifest-v1.json");
+    fixture.write(MANIFEST, manifest);
+    let backup = "var/lib/dns-manager/bootstrap/backups/1798212589/etc/dnsmasq.conf";
+    fixture.write(backup, ORIGINAL);
+    fixture.write(CONF, &format!("{ORIGINAL}{LINE}"));
+    fixture.write(
+        DROP_IN,
+        "# Generated by dns-manager. Do not edit.\nbind-dynamic\nlocal-service\n",
+    );
+    for (dir, mode) in [
+        ("var/lib/dns-manager", 0o751),
+        ("etc/dnsmasq.d/dns-manager", 0o755),
+    ] {
+        fs::set_permissions(fixture.path(dir), fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    let plan = fixture.plan().await;
+    assert_eq!(plan.blockers, []);
+    let steps: Vec<_> = plan.changes.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        steps,
+        [
+            "directory /etc/caddy/dns-manager, owner me, mode 0755",
+            "add one line to /etc/caddy/Caddyfile, after a backup",
+            "reload caddy.service, so that it reads the configuration",
+        ]
+    );
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(actions_on(&fixture, DNSMASQ), []);
+    let manifest = fixture.manifest();
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(manifest["created_at"], "2026-12-25T15:29:49Z");
+
+    let tree = fixture.tree();
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(fixture.tree(), tree);
+    assert_eq!(actions_on(&fixture, CADDY), [UnitAction::Reload]);
+
+    // Back to before Milestone 1, which had started and enabled dnsmasq.
+    let plan = fixture.teardown().await;
+    assert_eq!(plan.warnings, [""; 0]);
+    assert_eq!(fixture.read(CONF), ORIGINAL);
+    assert_eq!(fixture.read(CADDYFILE), SITES);
+    assert!(!fixture.path("etc/dnsmasq.d").exists() && !fixture.path(CADDY_DIR).exists());
+    assert!(!fixture.path("var/lib/dns-manager/bootstrap").exists());
+    assert_eq!(unit(&fixture, DNSMASQ).await, (false, false));
+    assert_eq!(unit(&fixture, CADDY).await, (true, true));
+    let left = fixture.tree();
+    assert_eq!(left[Path::new(CADDYFILE)], original[Path::new(CADDYFILE)]);
+}
+
+#[tokio::test]
+async fn teardown_reverses_a_milestone_1_bootstrap() {
+    let fixture = Fixture::new(FakeUnits::running(&[DNSMASQ]));
+    fixture.write(MANIFEST, include_str!("fixtures/manifest-v1.json"));
+    let backup = "var/lib/dns-manager/bootstrap/backups/1798212589/etc/dnsmasq.conf";
+    fixture.write(backup, ORIGINAL);
+    fixture.write(CONF, &format!("{ORIGINAL}{LINE}"));
+    fixture.write(DROP_IN, "x");
+    let plan = fixture.teardown().await;
+    assert_eq!(plan.warnings, [""; 0]);
+    assert_eq!(fixture.read(CONF), ORIGINAL);
+    assert_eq!(unit(&fixture, DNSMASQ).await, (false, false));
+}
+
+#[tokio::test]
+async fn without_caddy_dns_is_prepared_and_caddy_can_follow() {
+    let fixture = Fixture::stopped();
+    let before = fixture.tree();
+    let plan = fixture.plan().await;
+    assert!(!plan.changes_caddy());
+    assert!(plan.notes[0].contains("Routes need Caddy"), "{plan:?}");
+    assert!(plan.notes[0].contains("sudo pacman -S caddy"), "{plan:?}");
+    fixture.bootstrap().await.unwrap();
+    assert!(!fixture.path("etc/caddy").exists());
+    let without_caddy = fixture.tree();
+
+    // Installing the package brings the unit and the Caddyfile.
+    let stopped = UnitState {
+        load: "loaded".into(),
+        active: "inactive".into(),
+        enabled: false,
+    };
+    fixture.units.set_state(CADDY, stopped);
+    fixture.write(CADDYFILE, SITES);
+    let actions = fixture.actions().len();
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(
+        fixture.actions()[actions..],
+        [UnitAction::Enable, UnitAction::Start]
+    );
+    assert_eq!(actions_on(&fixture, CADDY).len(), 2);
+    assert_eq!(fixture.read(CADDYFILE), imported(SITES));
+
+    fixture.teardown().await;
+    assert_eq!(fixture.read(CADDYFILE), SITES);
+    assert_eq!(fixture.read(CONF), ORIGINAL);
+    assert_eq!(unit(&fixture, CADDY).await, (false, false));
+    assert_eq!(unit(&fixture, DNSMASQ).await, (false, false));
+    fs::remove_dir_all(fixture.path("etc/caddy")).unwrap();
+    assert_eq!(fixture.tree(), before);
+    assert_ne!(without_caddy, before);
+}
+
+#[tokio::test]
+async fn a_masked_caddy_is_left_alone() {
+    let fixture = Fixture::stopped();
+    let masked = UnitState {
+        load: "masked".into(),
+        active: "inactive".into(),
+        enabled: false,
+    };
+    fixture.units.set_state(CADDY, masked);
+    let plan = fixture.plan().await;
+    assert_eq!(plan.blockers, []);
+    assert!(!plan.changes_caddy());
+    assert!(plan.notes[0].contains("unmask caddy.service"), "{plan:?}");
+}
+
+#[tokio::test]
+async fn a_caddyfile_that_cannot_take_the_line_is_refused_and_nothing_changes() {
+    for (marker, hint) in [
+        ("# braceless", "braces"),
+        ("# breaks", "braces"),
+        ("# broken", IMPORT_LINE),
+    ] {
+        let fixture = both_running();
+        fixture.write(CADDYFILE, &format!("{marker}\nexample.com\nrespond ok\n"));
+        let before = fixture.tree();
+        let error = fixture.bootstrap().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ApplyFailed);
+        assert!(
+            error.message.contains("/etc/caddy/Caddyfile is unchanged"),
+            "{error}"
+        );
+        assert!(error.hint.as_ref().unwrap().contains(hint), "{error:?}");
+        assert_eq!(fixture.tree(), before, "{marker}");
+        assert_eq!(fixture.actions(), []);
+    }
+}
+
+#[tokio::test]
+async fn the_copies_of_the_check_are_private_and_removed() {
+    let mut fixture = both_stopped();
+    let adapt = Arc::new(FakeAdapt::default());
+    fixture.host.adapt = Arc::clone(&adapt) as Arc<dyn Adapt>;
+    fixture.bootstrap().await.unwrap();
+    let seen = adapt.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    for (copy, mode) in seen {
+        assert_eq!(mode, 0o600);
+        assert!(!copy.exists());
+    }
+    let left = fs::read_dir(fixture.path("etc/caddy")).unwrap().count();
+    assert_eq!(left, 2, "the Caddyfile and the Managed Directory");
+    let backup = fixture.manifest()["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| change["path"] == "/etc/caddy/Caddyfile")
+        .unwrap()["backup"]
+        .clone();
+    let backup = format!("var/lib/dns-manager/bootstrap/{}", backup.as_str().unwrap());
+    let mode = fs::metadata(fixture.path(&backup)).unwrap().mode() & 0o7777;
+    assert_eq!(mode, 0o600, "it may hold secrets");
+}
+
+#[tokio::test]
+async fn teardown_removes_what_a_killed_check_left_behind() {
+    let fixture = both_stopped();
+    let before = fixture.tree();
+    fixture.bootstrap().await.unwrap();
+    for left in [
+        ".Caddyfile.dns-manager-new",
+        ".Caddyfile.check.dns-manager-new",
+        ".dns-manager-sample.dns-manager-new",
+    ] {
+        fixture.write(&format!("etc/caddy/{left}"), "secret");
+    }
+    fixture.teardown().await;
+    assert_eq!(fixture.tree(), before);
+}
+
+#[tokio::test]
+async fn an_edited_caddyfile_only_loses_the_marked_line() {
+    let fixture = both_running();
+    fixture.bootstrap().await.unwrap();
+    let edited = format!("# mine\n{}b.test {{\n}}\n", imported(SITES));
+    fixture.write(CADDYFILE, &edited);
+    assert_eq!(fixture.plan().await.changes, []);
+    let plan = fixture.teardown().await;
+    assert_eq!(
+        fixture.read(CADDYFILE),
+        format!("# mine\n{SITES}b.test {{\n}}\n")
+    );
+    assert_eq!(plan.warnings.len(), 1, "{plan:?}");
+    assert!(plan.warnings[0].starts_with("/etc/caddy/Caddyfile was edited"));
+    let backup = plan.warnings[0].rsplit(' ').next().unwrap();
+    assert_eq!(fs::read_to_string(backup).unwrap(), SITES);
+}
+
+#[tokio::test]
+async fn an_import_of_the_administrator_is_used_and_never_removed() {
+    let fixture = both_running();
+    let own = format!("{SITES}import dns-manager/*.caddy\n");
+    fixture.write(CADDYFILE, &own);
+    let before = fixture.tree();
+    let plan = fixture.plan().await;
+    let changes: Vec<_> = plan.changes.iter().map(ToString::to_string).collect();
+    assert!(!changes.iter().any(|change| change.contains("Caddyfile")));
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(fixture.read(CADDYFILE), own);
+    fixture.teardown().await;
+    assert_eq!(fixture.tree(), before);
+}
+
+#[tokio::test]
+async fn a_linked_caddyfile_is_not_edited() {
+    let fixture = both_stopped();
+    fs::rename(fixture.path(CADDYFILE), fixture.path("etc/caddy/real")).unwrap();
+    symlink("real", fixture.path(CADDYFILE)).unwrap();
+    let before = fixture.tree();
+    let error = fixture.bootstrap().await.unwrap_err();
+    assert!(error.message.contains("symbolic link"), "{error}");
+    let hint = error.hint.unwrap();
+    assert!(hint.contains(IMPORT_LINE));
+    assert!(hint.contains("put braces around that site first"), "{hint}");
+    assert_eq!(fixture.tree(), before);
+
+    // The advice in the hint works.
+    fixture.write("etc/caddy/real", &imported(SITES));
+    fixture.bootstrap().await.unwrap();
+    let plan = fixture.teardown().await;
+    assert!(plan.warnings[0].contains("symbolic link"), "{plan:?}");
+    assert_eq!(fixture.read("etc/caddy/real"), imported(SITES));
+}
+
+#[tokio::test]
+async fn a_missing_caddyfile_is_created_and_removed_again() {
+    let fixture = Fixture::new(FakeUnits::installed(&[DNSMASQ, CADDY]));
+    let before = fixture.tree();
+    fixture.bootstrap().await.unwrap();
+    assert_eq!(fixture.read(CADDYFILE), format!("{IMPORT_LINE}\n"));
+    fixture.teardown().await;
+    assert_eq!(fixture.tree(), before);
+}
+
+#[tokio::test]
+async fn a_run_that_failed_at_caddy_can_be_reversed_or_finished() {
+    for finish in [false, true] {
+        let fixture = both_stopped();
+        let before = fixture.tree();
+        let failure = job_failed(UnitAction::Start, CADDY);
+        fixture.units.fail_next(UnitAction::Start, CADDY, failure);
+        let error = fixture.bootstrap().await.unwrap_err();
+        assert!(error.hint.unwrap().contains("teardown"));
+        assert_eq!(fixture.manifest()["complete"], false);
+        if finish {
+            fixture.bootstrap().await.unwrap();
+            assert_eq!(fixture.manifest()["complete"], true);
+            assert_eq!(fixture.plan().await.changes, []);
+        }
+        fixture.teardown().await;
+        assert_eq!(fixture.tree(), before);
+        assert_eq!(unit(&fixture, DNSMASQ).await, (false, false));
+        assert_eq!(unit(&fixture, CADDY).await, (false, false));
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_rejects_the_old_configuration_does_not_keep_the_other_from_it() {
+    let fixture = both_running();
+    let before = fixture.tree();
+    fixture.bootstrap().await.unwrap();
+    let failure = job_failed(UnitAction::Restart, DNSMASQ);
+    fixture
+        .units
+        .fail_next(UnitAction::Restart, DNSMASQ, failure);
+    let plan = fixture.plan_teardown().await;
+    assert!(teardown(&fixture.host, &plan).await.is_err());
+    assert_eq!(fixture.tree(), before);
+    assert_eq!(actions_on(&fixture, CADDY), [UnitAction::Reload; 2]);
+}
+
+#[tokio::test]
+async fn a_holder_of_port_80_or_443_is_warned_about() {
+    let fixture = both_stopped();
+    let warnings = async || -> Vec<String> {
+        let inspection = inspect(&fixture.host).await.unwrap();
+        let web = |text: &String| text.contains("keeps Caddy from serving");
+        inspection.warnings.into_iter().filter(web).collect()
+    };
+    assert_eq!(warnings().await, [""; 0]);
+    let line =
+        |port, inode| format!("1: 00000000:{port} 00000000:0000 0A 0:0 0:0 0 0 0 {inode} 2\n");
+    let table = format!("header\n{}{}", line("0050", 7), line("01BB", 8));
+    fixture.write("proc/net/tcp", &table);
+    fixture.write("proc/12/comm", "nginx");
+    fs::create_dir_all(fixture.path("proc/12/fd")).unwrap();
+    symlink("socket:[7]", fixture.path("proc/12/fd/3")).unwrap();
+    let found = warnings().await;
+    assert!(
+        found[0].starts_with("port 80 is held by nginx (pid 12) on tcp"),
+        "{found:?}"
+    );
+    assert!(
+        found[1].starts_with("port 443 is held by a process that only root"),
+        "{found:?}"
+    );
+    assert_eq!(fixture.plan().await.blockers, []);
+
+    // Caddy itself is no problem.
+    fixture.write("proc/12/comm", "caddy");
+    let running = active(true);
+    fixture.units.set_state(CADDY, running);
+    assert_eq!(warnings().await, [""; 0]);
+}
+
+/// With the `caddy` that CI installs.
+#[tokio::test]
+async fn caddy_itself_tells_which_caddyfile_can_take_the_line() {
+    let real = |caddyfile: &str| {
+        let mut fixture = both_stopped();
+        fixture.host.adapt = Arc::new(CaddyAdapt::new(Duration::from_secs(30)));
+        fixture.write(CADDYFILE, caddyfile);
+        fixture
+    };
+    for good in [
+        SITES,
+        "",
+        "{\n\thttp_port 8080\n}\n",
+        "example.com {\n\trespond ok\n}\n",
+        // A relative import, which the check next to the Caddyfile understands.
+        "import snippets\n:8080 {\n\timport hello\n}\n",
+    ] {
+        let fixture = real(good);
+        fixture.write("etc/caddy/snippets", "(hello) {\n\trespond hello\n}\n");
+        fixture
+            .bootstrap()
+            .await
+            .unwrap_or_else(|error| panic!("{good:?}: {error:?}"));
+        assert!(
+            fixture
+                .read(CADDYFILE)
+                .ends_with(&format!("{IMPORT_LINE}\n"))
+        );
+    }
+    for (bad, hint) in [
+        ("example.com\nrespond ok\n", "braces"),
+        ("example.com\n\nreverse_proxy localhost:8000\n", "braces"),
+        ("example.com {\n", IMPORT_LINE),
+    ] {
+        let fixture = real(bad);
+        let before = fixture.tree();
+        let error = fixture.bootstrap().await.unwrap_err();
+        assert!(
+            error.hint.as_ref().unwrap().contains(hint),
+            "{bad:?}: {error:?}"
+        );
+        assert_eq!(fixture.tree(), before, "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_check_adapts_and_never_validates() {
+    let mut fixture = both_stopped();
+    let log = fixture.path("arguments");
+    let program = fixture.path("caddy");
+    fixture.write(
+        "caddy",
+        &format!(
+            "#!/bin/sh\necho \"$1\" >>{}\nexec caddy \"$@\"\n",
+            log.display()
+        ),
+    );
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.host.adapt = Arc::new(CaddyAdapt::with_program(program, Duration::from_secs(30)));
+    fixture.write(CADDYFILE, "example.com\nrespond ok\n");
+    assert!(fixture.bootstrap().await.is_err());
+    fixture.write(CADDYFILE, SITES);
+    fixture.bootstrap().await.unwrap();
+    let arguments = fixture.read("arguments");
+    assert!(arguments.lines().count() >= 2);
+    assert!(arguments.lines().all(|word| word == "adapt"), "{arguments}");
 }

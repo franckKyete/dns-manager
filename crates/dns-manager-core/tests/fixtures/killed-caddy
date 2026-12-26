@@ -1,0 +1,3 @@
+#!/bin/sh
+# Stands in for a `caddy` that the kernel kills.
+kill -9 $$

@@ -103,6 +103,7 @@ fn log(event: &Event) {
             revision,
         } => warn!(%subsystem, revision, "rolled back to the previous configuration"),
         Event::ServiceRestarted { subsystem, unit } => info!(%subsystem, unit, "service restarted"),
+        Event::ServiceReloaded { subsystem, unit } => info!(%subsystem, unit, "service reloaded"),
         Event::StateRecovered {
             restored_from,
             quarantined,

@@ -21,11 +21,17 @@ fn version_works_without_a_daemon() {
 fn help_lists_every_planned_command() {
     let mut assert = dns_manager().arg("--help").assert().success();
     for command in [
+        "register",
+        "unregister",
+        "list",
+        "get",
+        "port",
         "status",
         "doctor",
         "reload",
         "version",
         "completions",
+        "slug",
         "bootstrap",
         "teardown",
         "daemon",
@@ -72,6 +78,90 @@ fn completions_go_to_stdout() {
             .stderr("");
     }
     dns_manager().args(["completions", "dos"]).assert().code(2);
+}
+
+#[test]
+fn slug_turns_text_into_a_label_without_a_daemon() {
+    let slug = |args: &[&str]| {
+        let mut command = dns_manager();
+        command.args(["--root", "/nonexistent", "slug"]).args(args);
+        command.assert()
+    };
+    slug(&["feature/Login_Page"])
+        .success()
+        .stdout("feature-login-page\n")
+        .stderr("");
+    slug(&["feature/Login_Page", "--json"])
+        .success()
+        .stdout("{\"ok\":true,\"data\":{\"slug\":\"feature-login-page\"}}\n")
+        .stderr("");
+    slug(&["//"])
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::starts_with("error[invalid-request]: "));
+    slug(&["", "--json"])
+        .code(2)
+        .stdout(predicate::str::starts_with(
+            r#"{"ok":false,"error":{"code":"invalid-request","#,
+        ))
+        .stderr(predicate::str::starts_with("error[invalid-request]: "));
+}
+
+#[test]
+fn the_help_of_register_says_how_to_register_many_routes() {
+    dns_manager()
+        .args(["register", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "in a loop is much faster with `--no-wait`",
+        ));
+}
+
+#[test]
+fn register_wants_one_destination_and_a_wait_the_daemon_can_keep() {
+    for args in [
+        &["register", "a.test"][..],
+        &["register", "a.test", "--port", "0"],
+        &[
+            "register",
+            "a.test",
+            "--port",
+            "1",
+            "--upstream",
+            "http://localhost:1",
+        ],
+        &["register", "a.test", "--port", "1", "--timeout", "51s"],
+        &[
+            "register",
+            "a.test",
+            "--port",
+            "1",
+            "--timeout",
+            "5s",
+            "--no-wait",
+        ],
+        &["register", "a/b", "--port", "1"],
+        &["register", "a.test", "--upstream", "localhost:3000"],
+    ] {
+        dns_manager()
+            .args(["--root", "/nonexistent"])
+            .args(args)
+            .assert()
+            .code(2);
+    }
+    dns_manager()
+        .args([
+            "--root",
+            "/nonexistent",
+            "register",
+            "a.test",
+            "--port",
+            "1",
+            "--json",
+        ])
+        .assert()
+        .code(6);
 }
 
 #[test]

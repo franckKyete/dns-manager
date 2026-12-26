@@ -16,7 +16,7 @@ use hickory_resolver::proto::rr::RecordType;
 use serde_json::Value;
 
 use crate::lan::{Answer, INTERFACE, Lan, Machine};
-use crate::systemd::{DAEMON, DNSMASQ, Job, Systemd};
+use crate::systemd::{CADDY, DAEMON, DNSMASQ, Job, Systemd};
 
 /// Files of the suite itself.
 pub const SUITE_DIR: &str = "/run/suite";
@@ -25,6 +25,10 @@ pub const PROGRAM: &str = "/run/suite/dns-manager";
 pub const CONFIG: &str = "/etc/dns-manager/config.toml";
 pub const DNSMASQ_CONF: &str = "/etc/dnsmasq.conf";
 pub const DROP_IN: &str = "/etc/dnsmasq.d/dns-manager/dns-manager.conf";
+pub const CADDYFILE: &str = "/etc/caddy/Caddyfile";
+pub const CADDY_FILE: &str = "/etc/caddy/dns-manager/dns-manager.caddy";
+/// Where the administrator of the fixtures puts sites of their own.
+pub const CADDY_CONF_D: &str = "/etc/caddy/conf.d";
 pub const STATE: &str = "/var/lib/dns-manager/state.json";
 pub const SOCKET: &str = "/run/dns-manager/control.sock";
 
@@ -57,6 +61,7 @@ dns-manager:x:801:801::/var/lib/dns-manager:/bin/false
 operator:x:1001:1001::/:/bin/sh
 admin:x:1002:1002::/:/bin/sh
 stranger:x:1003:1003::/:/bin/sh
+caddy:x:802:802::/var/lib/caddy:/bin/false
 ";
 const GROUP: &str = "\
 root:x:0:
@@ -66,11 +71,26 @@ wheel:x:900:admin
 operator:x:1001:
 admin:x:1002:
 stranger:x:1003:
+caddy:x:802:
 ";
 /// What an administrator could have: a byte that is not UTF-8, and no newline at the end.
 const ORIGINAL_DNSMASQ_CONF: &[u8] =
     b"# caf\xe9: settings of this host\n#port=5353\ndomain-needed\n\
 address=/printer.lan/10.77.0.9\nbogus-priv";
+/// Like the file of Arch, with the admin socket and a site for every other name. Unlike that file
+/// it keeps Caddy away from the trust stores.
+const ORIGINAL_CADDYFILE: &str = "\
+{
+\tadmin unix//run/caddy/admin.socket
+\tskip_install_trust
+}
+
+http:// {
+\trespond \"the page of the administrator\"
+}
+
+import /etc/caddy/conf.d/*
+";
 
 #[derive(Debug, Clone, Copy)]
 pub enum User {
@@ -105,12 +125,17 @@ pub struct Host {
 }
 
 impl Host {
-    /// A host with dnsmasq and dns-manager installed, and neither running.
+    /// A host with dnsmasq, Caddy, and dns-manager installed, and none of them running.
     pub fn new() -> Self {
         // The dynamic linker of every program needs it.
         let linker_cache = fs::read("/etc/ld.so.cache").ok();
         for dir in ["/run", "/etc", "/var/lib"] {
             mount(&["-t", "tmpfs", "-o", "mode=755", "tmpfs", dir]);
+        }
+        // The one trust store outside `/etc` that a program could add to.
+        let local_anchors = "/usr/local/share/ca-certificates";
+        if Path::new(local_anchors).is_dir() {
+            mount(&["-t", "tmpfs", "-o", "mode=755", "tmpfs", local_anchors]);
         }
         if let Some(cache) = linker_cache {
             fs::write("/etc/ld.so.cache", cache).unwrap();
@@ -119,6 +144,13 @@ impl Host {
         fs::write("/etc/group", GROUP).unwrap();
         fs::write("/etc/hosts", "127.0.0.1 localhost\n").unwrap();
         fs::write(DNSMASQ_CONF, ORIGINAL_DNSMASQ_CONF).unwrap();
+        fs::create_dir_all(CADDY_CONF_D).unwrap();
+        fs::write(CADDYFILE, ORIGINAL_CADDYFILE).unwrap();
+        // `tmpfiles` creates the home of Caddy, and systemd the directory of its admin socket.
+        for dir in ["/var/lib/caddy", "/run/caddy"] {
+            fs::create_dir(dir).unwrap();
+            std::os::unix::fs::chown(dir, Some(802), Some(802)).unwrap();
+        }
         fs::create_dir(SUITE_DIR).unwrap();
         fs::write(PROGRAM, "").unwrap();
         mount(&["--bind", env!("CARGO_BIN_EXE_dns-manager"), PROGRAM]);
@@ -150,6 +182,17 @@ impl Host {
         assert!(output.status.success(), "[bootstrap] {}", text(&output));
         self.systemd.run(Job::Start, DAEMON);
         self.wait_for_status("ready", |status| status["daemon"]["state"] == "ready");
+    }
+
+    /// Has the daemon look for drift this often, instead of once a minute. To be called before it
+    /// starts.
+    pub fn audit_every(&self, interval: Duration) {
+        let mut config = fs::read_to_string(CONFIG).unwrap();
+        config.push_str(&format!(
+            "[lifecycle]\naudit_interval = \"{}s\"\n",
+            interval.as_secs()
+        ));
+        fs::write(CONFIG, config).unwrap();
     }
 
     pub fn configure(&self, zones: &[&str]) {
@@ -276,19 +319,19 @@ impl Drop for Host {
             "dns-manager status",
             &text(&self.cli(User::Root, &["status"])),
         );
-        for unit in [DAEMON, DNSMASQ] {
+        for unit in [DAEMON, DNSMASQ, CADDY] {
             let (active, enabled) = self.systemd.state(unit);
             let title = format!("journal of {unit}, which is {active} (enabled: {enabled})");
             show(&title, &self.systemd.journal(unit));
         }
-        for file in [CONFIG, DNSMASQ_CONF, DROP_IN, STATE] {
+        for file in [CONFIG, DNSMASQ_CONF, DROP_IN, CADDYFILE, CADDY_FILE, STATE] {
             let contents = fs::read(file).map_or_else(
                 |error| error.to_string(),
                 |contents| String::from_utf8_lossy(&contents).into_owned(),
             );
             show(file, &contents);
         }
-        for tree in ["/etc/dnsmasq.d", "/var/lib/dns-manager"] {
+        for tree in ["/etc/dnsmasq.d", "/etc/caddy", "/var/lib/dns-manager"] {
             show(tree, &format!("{:#?}", files_below(tree).keys()));
         }
         let addresses = Command::new("ip").args(["-brief", "address"]).output();

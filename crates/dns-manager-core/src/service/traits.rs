@@ -7,6 +7,7 @@ use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DaemonError, ErrorCode, Result};
+use crate::service::units;
 
 /// Queries and controls systemd units.
 ///
@@ -92,7 +93,12 @@ impl UnitAction {
             other => format!("systemd reported `{other}`"),
         };
         let mut hint = format!("see `systemctl status {unit}` and `journalctl -u {unit}`");
-        if result == "failed" {
+        if result == "failed" && unit == units::CADDY {
+            hint.push_str(
+                "; Arch's caddy.service refuses to start more than 10 times in 4 hours, until \
+                 `sudo systemctl reset-failed caddy`",
+            );
+        } else if result == "failed" {
             hint.push_str(
                 "; by default systemd also refuses a unit that starts more than 5 times in 10 \
                  seconds, so wait before you retry",

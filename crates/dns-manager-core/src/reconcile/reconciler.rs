@@ -1,5 +1,6 @@
 //! The task that owns the Desired State.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -12,21 +13,28 @@ use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::address::{AddressWatch, NetworkSource, facts, same_policy};
+use super::lanes::{Lane, Lanes, is_serving, service_event, unit_of};
 use super::pipeline::{self, Applied, DesiredState, Failure, Rollback, Subsystem};
-use super::scheduler::{Cause, Ended, Schedule};
+use super::routes::{Left, RouteBook, Routes};
+use super::scheduler::{Cause, Ended};
 use crate::config::{Config, NetworkConfig};
 use crate::diagnostics::status::{
     AddressFacts, DaemonState, OwnerWarning, StatusPublisher, StatusSnapshot,
 };
+use crate::domain::hostname::Hostname;
 use crate::domain::node::NodeState;
-use crate::domain::zone::managed_zones;
+use crate::domain::route::Route;
+use crate::domain::zone::{ManagedZone, managed_zones, zones_with_sources};
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::{Event, EventBus, SubsystemId};
 use crate::net::{NetworkSnapshot, Selection, SelectionReason};
 use crate::service::traits::UnitController;
-use crate::service::units;
 use crate::state::{Loaded, Origin, State, StateError, StateStore};
 use crate::time::Timestamp;
+
+mod mutate;
+
+pub use mutate::Mutated;
 
 const INPUTS: usize = 64;
 /// Long enough for a restart with its verification. The unit is stopped by force after 30 s.
@@ -53,13 +61,16 @@ pub struct Setup {
     pub events: EventBus,
 }
 
+/// The managed Zones, and where each comes from.
+pub type Zones = BTreeMap<Hostname, ManagedZone>;
+
 /// Saves the state, blocking. [`StateStore::save`], except in tests of its failures.
 type Store = dyn Fn(&mut State) -> std::result::Result<(), StateError> + Send + Sync;
 
 /// Owns the Desired State and brings every subsystem to it.
 ///
 /// The revision counts the accepted changes of what subsystems render from: the Advertised Address,
-/// the Zones, and the DNS settings, whether they come from the state or from `config.toml`. The
+/// the Zones, the Routes, and the DNS settings, whether they come from the state or from `config.toml`. The
 /// state file stores the number, but not the configuration behind it.
 pub struct Reconciler {
     config: watch::Sender<Arc<Config>>,
@@ -90,7 +101,9 @@ pub struct Reconciler {
     polled_at: Instant,
     audited_at: Instant,
 
-    lanes: Vec<Lane>,
+    lanes: Lanes,
+    routes: RouteBook,
+    zones: watch::Sender<Arc<Zones>>,
     units: Arc<dyn UnitController>,
     network: Arc<dyn NetworkSource>,
     status: StatusPublisher,
@@ -101,17 +114,12 @@ pub struct Reconciler {
     inputs: mpsc::Receiver<Input>,
 }
 
-/// One subsystem. Lanes run independently of each other.
-struct Lane {
-    subsystem: Arc<dyn Subsystem>,
-    schedule: Schedule,
-}
-
 enum Input {
     Reload {
         candidate: Box<Result<Config>>,
         reply: oneshot::Sender<Result<u64>>,
     },
+    Mutate(Box<mutate::Mutation>),
     Network(Result<NetworkSnapshot>),
     Finished(Finished),
 }
@@ -119,6 +127,8 @@ enum Input {
 struct Finished {
     lane: usize,
     revision: u64,
+    /// The Routes that the run was given.
+    routes: BTreeMap<Hostname, Route>,
     cause: Cause,
     outcome: std::result::Result<Applied, Failure>,
     /// systemd's `ActiveState` after the run, if it could be read.
@@ -130,6 +140,8 @@ struct Finished {
 pub struct ReconcilerHandle {
     inputs: mpsc::Sender<Input>,
     status: watch::Receiver<Arc<StatusSnapshot>>,
+    routes: watch::Receiver<Arc<Routes>>,
+    zones: watch::Receiver<Arc<Zones>>,
     config: watch::Receiver<Arc<Config>>,
 }
 
@@ -153,6 +165,16 @@ impl ReconcilerHandle {
     /// The latest status. It is valid before the Reconciler runs, too.
     pub fn status(&self) -> watch::Receiver<Arc<StatusSnapshot>> {
         self.status.clone()
+    }
+
+    /// What became of every stored Route. Valid before the Reconciler runs, too.
+    pub fn routes(&self) -> watch::Receiver<Arc<Routes>> {
+        self.routes.clone()
+    }
+
+    /// Every managed Zone, with where it comes from. Valid before the Reconciler runs, too.
+    pub fn zones(&self) -> watch::Receiver<Arc<Zones>> {
+        self.zones.clone()
     }
 
     /// The running configuration, for whoever has to follow a reload.
@@ -193,10 +215,17 @@ impl Reconciler {
             }
         });
         let (sender, inputs) = mpsc::channel(INPUTS);
-        let lanes = setup.subsystems.into_iter().map(|subsystem| Lane {
-            subsystem,
-            schedule: Schedule::default(),
+        let on_disk = setup.subsystems.iter().flat_map(|s| s.served_on_disk());
+        let on_disk = on_disk.collect();
+        let lanes = Lanes::new(setup.subsystems, state.revision);
+        status.update(|facts| {
+            for (subsystem, revision) in lanes.input_revisions() {
+                facts.set_input_revision(subsystem, revision);
+            }
         });
+        let routes = RouteBook::new(&state.routes, on_disk);
+        status.update(|facts| facts.set_route_counts(routes.counts()));
+        let zones = zones_with_sources(&setup.config.zones, &state.zones);
         let store = setup.store;
         let now = Instant::now();
         Self {
@@ -216,7 +245,9 @@ impl Reconciler {
             started_at: now,
             polled_at: now,
             audited_at: now,
-            lanes: lanes.collect(),
+            lanes,
+            routes,
+            zones: watch::Sender::new(Arc::new(zones)),
             units: setup.units,
             network: setup.network,
             status,
@@ -232,6 +263,8 @@ impl Reconciler {
         ReconcilerHandle {
             inputs: self.sender.clone(),
             status: self.status.subscribe(),
+            routes: self.routes.subscribe(),
+            zones: self.zones.subscribe(),
             config: self.config.subscribe(),
         }
     }
@@ -271,6 +304,7 @@ impl Reconciler {
                 // The caller may have gone away.
                 let _ = reply.send(result);
             }
+            Input::Mutate(mutation) => self.answer(*mutation).await,
             Input::Network(result) => self.network_read(result).await,
             Input::Finished(finished) => self.run_finished(finished),
         }
@@ -290,7 +324,7 @@ impl Reconciler {
             .lanes
             .iter()
             .filter(|_| self.ready)
-            .filter_map(|lane| lane.schedule.due(network.min_apply_interval));
+            .filter_map(|lane| lane.due(network));
         runs.chain(confirm_at)
             .chain(self.advise_until)
             .chain([self.polled_at + self.poll_interval(network)])
@@ -320,13 +354,12 @@ impl Reconciler {
         if now >= self.audited_at + config.lifecycle.audit_interval {
             self.audited_at = now;
             self.capture();
-            for lane in &mut self.lanes {
-                lane.schedule.audit(now);
-            }
+            self.lanes.audit(now);
+            // Saving again changes nothing that a subsystem renders from.
             if self.unsaved && self.accept(self.state.clone()).await.is_ok() {
                 self.publish_desired();
-                self.request_runs();
             }
+            self.release_unused_ports().await;
         }
         let confirm_at = self.address.confirm_at(network.debounce_interval);
         if now >= self.polled_at + self.poll_interval(network)
@@ -341,7 +374,7 @@ impl Reconciler {
         }
         if self.ready {
             for index in 0..self.lanes.len() {
-                let due = self.lanes[index].schedule.due(network.min_apply_interval);
+                let due = self.lanes[index].due(network);
                 if due.is_some_and(|due| now >= due) {
                     self.start_run(index);
                 }
@@ -350,6 +383,23 @@ impl Reconciler {
     }
 
     // ---- Desired State ----
+
+    /// Accepts a changed state, and asks the subsystems whose input changed with it to run.
+    async fn change(&mut self, state: State) -> Result<u64> {
+        let config = self.config.borrow().clone();
+        let before = inputs(&self.state, &config);
+        self.accept(state).await?;
+        self.inputs_changed(&before, &config);
+        self.publish_desired();
+        Ok(self.state.revision)
+    }
+
+    /// To be called after a change, with what the subsystems rendered from before it.
+    fn inputs_changed(&mut self, before: &DesiredState, config: &Config) {
+        let after = inputs(&self.state, config);
+        self.lanes
+            .changed(before, &after, self.state.revision, Instant::now());
+    }
 
     /// Saves `state` as the next revision, and only then makes it the Desired State.
     async fn accept(&mut self, mut state: State) -> Result<()> {
@@ -408,10 +458,25 @@ impl Reconciler {
     }
 
     fn publish_desired(&mut self) {
+        let sources = zones_with_sources(&self.config.borrow().zones, &self.state.zones);
+        self.zones.send_if_modified(|current| {
+            let changed = **current != sources;
+            if changed {
+                *current = Arc::new(sources);
+            }
+            changed
+        });
         let zones = managed_zones(&self.config.borrow().zones, &self.state.zones);
         let revision = self.state.revision;
-        self.status
-            .update(|facts| facts.set_desired(revision, zones.into_keys()));
+        self.routes.set_desired(&self.state.routes);
+        let routes = self.routes.counts();
+        self.status.update(|facts| {
+            facts.set_desired(revision, zones.into_keys());
+            facts.set_route_counts(routes);
+            for (subsystem, revision) in self.lanes.input_revisions() {
+                facts.set_input_revision(subsystem, revision);
+            }
+        });
     }
 
     async fn reload(&mut self, candidate: Result<Config>) -> Result<u64> {
@@ -427,7 +492,9 @@ impl Reconciler {
             state.node.advertised_address = Some(selection.address.into());
         }
         if desired(&state, &config) != desired(&self.state, &running) {
+            let before = inputs(&self.state, &running);
             self.accept(state).await?;
+            self.inputs_changed(&before, &config);
         }
 
         if config.lifecycle.apply_timeout != running.lifecycle.apply_timeout {
@@ -448,6 +515,7 @@ impl Reconciler {
             self.set_unreadable(None);
         }
         self.capture();
+        self.lanes.requested_by_user();
         self.request_runs();
         Ok(self.state.revision)
     }
@@ -534,7 +602,7 @@ impl Reconciler {
         if changed {
             let mut state = self.state.clone();
             state.node.advertised_address = Some(selection.address.into());
-            if self.accept(state).await.is_err() {
+            if self.change(state).await.is_err() {
                 // The next poll tries again.
                 self.use_last_known_address(None);
                 return;
@@ -542,7 +610,8 @@ impl Reconciler {
         }
         let first = !self.selected;
         self.selection_adopted(current, &selection);
-        if changed || first {
+        // A changed address has asked for the runs it needs.
+        if first {
             self.request_runs();
         }
     }
@@ -634,11 +703,10 @@ impl Reconciler {
 
     // ---- runs ----
 
+    /// Asks every subsystem to apply again, whether its input changed or not: at the start, and
+    /// when the user reloads.
     fn request_runs(&mut self) {
-        let now = Instant::now();
-        for lane in &mut self.lanes {
-            lane.schedule.request(now);
-        }
+        self.lanes.request_all(Instant::now());
     }
 
     fn start_run(&mut self, index: usize) {
@@ -646,7 +714,7 @@ impl Reconciler {
             return;
         };
         let lane = &mut self.lanes[index];
-        let cause = lane.schedule.start();
+        let cause = lane.start();
         let subsystem = lane.subsystem.clone();
         let id = subsystem.id();
         let revision = self.state.revision;
@@ -665,6 +733,8 @@ impl Reconciler {
                     error: crashed("the apply"),
                     // Unknown, but the subsystem itself knows what it left unfinished.
                     rollback: Rollback::NotNeeded,
+                    left_out: Box::default(),
+                    unserved: false,
                 })
             });
             let unit_state = AssertUnwindSafe(units.unit_state(unit_of(id))).catch_unwind();
@@ -672,6 +742,7 @@ impl Reconciler {
             let finished = Finished {
                 lane: index,
                 revision,
+                routes: desired.routes,
                 cause,
                 outcome,
                 unit_state: unit_state.map(|state| state.active),
@@ -684,30 +755,46 @@ impl Reconciler {
         let Finished {
             lane,
             revision,
+            routes,
             cause,
             outcome,
             unit_state,
         } = finished;
         let lane = &mut self.lanes[lane];
         let subsystem = lane.subsystem.id();
+        let notes = lane.subsystem.caddyfile_notes();
         let ended = match &outcome {
             Ok(Applied { changed: false, .. }) => Ended::Unchanged,
             Ok(_) => Ended::Changed,
             Err(_) => Ended::Failed,
         };
-        lane.schedule.finish(Instant::now(), ended);
+        lane.finish(Instant::now(), ended);
 
         match outcome {
             Ok(applied) => {
+                if subsystem == SubsystemId::Proxy {
+                    if applied.not_set_up {
+                        let stopped = is_stopped(unit_state.as_deref());
+                        self.routes.not_set_up(revision, stopped);
+                    } else {
+                        self.routes.applied(revision, routes, applied.left_out);
+                    }
+                }
+                let routes = self.routes.counts();
                 self.status.update(|facts| {
-                    facts.record_applied(subsystem, revision, applied.artifact_hash);
-                    facts.set_unit_state(subsystem, unit_state);
+                    facts.set_route_counts(routes);
+                    if let Some(notes) = notes {
+                        facts.set_caddyfile_notes(notes);
+                    }
+                    if applied.not_set_up {
+                        facts.record_not_set_up(subsystem, revision);
+                    } else {
+                        facts.record_applied(subsystem, revision, applied.artifact_hash);
+                        facts.set_unit_state(subsystem, unit_state);
+                    }
                 });
                 if applied.changed {
-                    self.events.publish(Event::ServiceRestarted {
-                        subsystem,
-                        unit: unit_of(subsystem).to_owned(),
-                    });
+                    self.events.publish(service_event(subsystem));
                 }
                 if applied.changed || cause == Cause::Change {
                     self.events.publish(Event::Applied {
@@ -718,9 +805,25 @@ impl Reconciler {
             }
             Err(failure) => {
                 let rolled_back = failure.rollback == Rollback::Done;
+                let in_doubt = matches!(failure.rollback, Rollback::Failed(_));
+                let unserved = failure.unserved;
+                let left_out = (*failure.left_out).clone();
                 let error = full_error(failure);
+                if subsystem == SubsystemId::Proxy {
+                    let left = Left {
+                        stopped: is_stopped(unit_state.as_deref()),
+                        unserved,
+                        in_doubt,
+                    };
+                    self.routes.failed(revision, routes, left_out, &error, left);
+                }
+                let routes = self.routes.counts();
                 self.status.update(|facts| {
-                    facts.record_failed(subsystem, error.clone(), rolled_back);
+                    facts.set_route_counts(routes);
+                    if let Some(notes) = notes {
+                        facts.set_caddyfile_notes(notes);
+                    }
+                    facts.record_failed(subsystem, revision, error.clone(), rolled_back);
                     facts.set_unit_state(subsystem, unit_state);
                 });
                 self.events.publish(Event::ApplyFailed {
@@ -756,7 +859,7 @@ impl Reconciler {
     /// down until then.
     async fn finish_runs(mut self) {
         let runs = async {
-            while self.lanes.iter().any(|lane| lane.schedule.is_running()) {
+            while self.lanes.iter().any(Lane::is_running) {
                 // Requests are dropped, which tells the callers.
                 if let Some(Input::Finished(finished)) = self.inputs.recv().await {
                     self.run_finished(finished);
@@ -769,10 +872,9 @@ impl Reconciler {
     }
 }
 
-fn unit_of(subsystem: SubsystemId) -> &'static str {
-    match subsystem {
-        SubsystemId::Dns => units::DNSMASQ,
-    }
+/// Whether the unit was seen not to serve.
+fn is_stopped(active_state: Option<&str>) -> bool {
+    active_state.is_some_and(|state| !is_serving(state))
 }
 
 fn address_of(state: &State) -> Option<Ipv4Addr> {
@@ -784,11 +886,18 @@ fn address_of(state: &State) -> Option<Ipv4Addr> {
 
 /// What the subsystems render from. `None` until an address is known.
 fn desired(state: &State, config: &Config) -> Option<DesiredState> {
-    Some(DesiredState {
-        advertised_address: address_of(state)?,
+    address_of(state).map(|_| inputs(state, config))
+}
+
+/// Like [`desired`], but also without an address, to tell what a change touches. Nothing is ever
+/// rendered from the placeholder.
+fn inputs(state: &State, config: &Config) -> DesiredState {
+    DesiredState {
+        advertised_address: address_of(state).unwrap_or(Ipv4Addr::UNSPECIFIED),
         zones: managed_zones(&config.zones, &state.zones),
         dns: config.dns.clone(),
-    })
+        routes: state.routes.clone(),
+    }
 }
 
 /// The status has room for one error, but what the service runs with now depends on the second.
@@ -813,6 +922,9 @@ fn crashed(what: &str) -> DaemonError {
 }
 
 #[cfg(test)]
+mod route_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::io;
@@ -829,6 +941,10 @@ mod tests {
     impl NetworkSource for NoNetwork {
         async fn capture(&self) -> Result<NetworkSnapshot> {
             Ok(NetworkSnapshot::default())
+        }
+
+        async fn listening_ports(&self) -> Result<std::collections::BTreeSet<u16>> {
+            Ok(std::collections::BTreeSet::new())
         }
     }
 

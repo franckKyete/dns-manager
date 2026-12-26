@@ -5,6 +5,7 @@ mod changes;
 pub mod client;
 pub mod commands;
 pub mod output;
+mod routes;
 
 use std::process::ExitCode;
 
@@ -26,11 +27,18 @@ pub fn run() -> ExitCode {
     }
     let paths = cli.root.map_or_else(Paths::system, Paths::with_root);
     match cli.command {
+        Command::Register(args) => commands::register::run(&args, &paths),
+        Command::Unregister(args) => commands::unregister::run(&args, &paths),
+        Command::List(args) => commands::list::run(&args, &paths),
+        Command::Get(args) => commands::get::run(&args, &paths),
+        Command::Zone(args) => commands::zone::run(&args, &paths),
+        Command::Port(args) => commands::port::run(&args, &paths),
         Command::Status(args) => commands::status::run(&args, &paths),
         Command::Doctor(args) => commands::doctor::run(&args, &paths),
         Command::Reload(args) => commands::reload::run(&args, &paths),
         Command::Version(args) => commands::version::run(&args, &paths),
         Command::Completions(args) => commands::completions::run(&args),
+        Command::Slug(args) => commands::slug::run(&args),
         Command::Bootstrap(args) => commands::bootstrap::run(&args),
         Command::Teardown(args) => commands::teardown::run(&args),
         Command::Daemon(args) => commands::daemon::run(args, paths),

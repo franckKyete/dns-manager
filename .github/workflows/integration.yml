@@ -19,7 +19,19 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install what the suite runs
-        run: sudo apt-get update && sudo apt-get install -y dnsmasq-base dbus-daemon iproute2 polkitd util-linux
+        run: sudo apt-get update && sudo apt-get install -y dnsmasq-base dbus-daemon iproute2 polkitd util-linux curl openssl
+      - name: Install Caddy, the version the golden files are checked against
+        env:
+          CADDY_VERSION: 2.11.7
+          # Of the archive, as listed in caddy_<version>_checksums.txt of the release.
+          CADDY_SHA512: a7a433a1b133efc3c8d10eb0b99d52a24b5ef5c322dc77f5282182b1c0402139ab83f3a99f0c52409df77d20123fb0b523edad8a66d8f5e49136197bf61ef0e7
+        run: |
+          cd "$(mktemp -d)"
+          archive="caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/${archive}"
+          echo "${CADDY_SHA512}  ${archive}" | sha512sum --check
+          tar -xzf "$archive" caddy
+          sudo install -m 0755 caddy /usr/local/bin/caddy
       - uses: Swatinem/rust-cache@v2
       - name: Run the suite as root, built as the ordinary user
         run: >-

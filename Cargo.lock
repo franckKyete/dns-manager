@@ -482,6 +482,7 @@ name = "dns-manager"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "async-trait",
  "axum",
  "clap",
  "clap_complete",
@@ -489,6 +490,7 @@ dependencies = [
  "futures",
  "hickory-resolver",
  "http-body-util",
+ "humantime",
  "hyper",
  "hyper-util",
  "predicates",
@@ -514,7 +516,11 @@ dependencies = [
  "globset",
  "hex",
  "hickory-resolver",
+ "http-body-util",
  "humantime-serde",
+ "hyper",
+ "hyper-util",
+ "idna",
  "netlink-packet-route",
  "proptest",
  "rtnetlink",

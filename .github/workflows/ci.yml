@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, M1]
+    branches: [main, M1, M2]
   pull_request:
 
 permissions:
@@ -24,6 +24,18 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install dnsmasq, used to validate rendered files
         run: sudo apt-get update && sudo apt-get install -y dnsmasq-base
+      - name: Install Caddy, used to check rendered files
+        env:
+          CADDY_VERSION: 2.11.7
+          # Of the archive, as listed in caddy_<version>_checksums.txt of the release.
+          CADDY_SHA512: a7a433a1b133efc3c8d10eb0b99d52a24b5ef5c322dc77f5282182b1c0402139ab83f3a99f0c52409df77d20123fb0b523edad8a66d8f5e49136197bf61ef0e7
+        run: |
+          cd "$(mktemp -d)"
+          archive="caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/${archive}"
+          echo "${CADDY_SHA512}  ${archive}" | sha512sum --check
+          tar -xzf "$archive" caddy
+          sudo install -m 0755 caddy /usr/local/bin/caddy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

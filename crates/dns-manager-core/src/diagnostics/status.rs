@@ -18,6 +18,7 @@ use uuid::Uuid;
 use crate::domain::hostname::Hostname;
 use crate::error::DaemonError;
 use crate::events::SubsystemId;
+use crate::reconcile::pipeline::CaddyfileNotes;
 
 /// Everything the status view shows, at one moment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +85,26 @@ pub struct ZoneStatus {
     pub name: Hostname,
     pub advertised_address: Option<Ipv4Addr>,
     pub dns: ZoneDnsState,
+    /// `None` from an older daemon, and if no proxy runs.
+    #[serde(default)]
+    pub proxy: Option<ZoneProxyState>,
+}
+
+/// Whether Caddy serves a Zone as the Desired State says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ZoneProxyState {
+    /// Applied and verified.
+    Applied,
+    /// Waiting for an apply.
+    Pending,
+    /// The last apply failed, or Caddy is not active.
+    Failed,
+    /// Caddy is not set up for dns-manager, and no Route needs it.
+    NotSetUp,
+    /// A value from a newer daemon. Never produced, only read.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Whether dnsmasq answers for a Zone as the Desired State says.
@@ -105,16 +126,22 @@ pub enum ZoneDnsState {
 #[serde(default)]
 pub struct Subsystems {
     pub dns: SubsystemStatus,
+    pub proxy: SubsystemStatus,
 }
 
 impl Subsystems {
-    fn iter(&self) -> impl Iterator<Item = (SubsystemId, &SubsystemStatus)> {
-        [(SubsystemId::Dns, &self.dns)].into_iter()
+    /// The subsystems that are expected to apply something: DNS always, the others once it is
+    /// known what they are to apply.
+    fn expected(&self) -> impl Iterator<Item = (SubsystemId, &SubsystemStatus)> {
+        let proxy = self.proxy.input_revision.map(|_| &self.proxy);
+        let proxy = proxy.map(|proxy| (SubsystemId::Proxy, proxy));
+        [(SubsystemId::Dns, &self.dns)].into_iter().chain(proxy)
     }
 
     fn get_mut(&mut self, id: SubsystemId) -> &mut SubsystemStatus {
         match id {
             SubsystemId::Dns => &mut self.dns,
+            SubsystemId::Proxy => &mut self.proxy,
         }
     }
 }
@@ -124,12 +151,19 @@ impl Subsystems {
 pub struct SubsystemStatus {
     /// The last revision applied successfully. A failed apply does not change it.
     pub applied_revision: Option<u64>,
+    /// The revision at which what the subsystem renders from last changed. A change of anything
+    /// else does not run it, so `applied_revision` may stay behind the revision of the daemon.
+    /// `None` from an older daemon, and for a subsystem that does not run.
+    pub input_revision: Option<u64>,
     /// Hash of the Managed Artifacts of `applied_revision`.
     pub artifact_hash: Option<String>,
     /// `None` until the first apply finishes.
     pub last_result: Option<ApplyResult>,
     /// Set exactly when `last_result` is a failure.
     pub last_error: Option<DaemonError>,
+    /// The revision that the failed apply was for, to tell whether a change was part of it. Set
+    /// exactly when `last_result` is a failure. `None` from an older daemon.
+    pub failed_revision: Option<u64>,
     /// The `ActiveState` that systemd reports for the unit. `None` when unknown.
     pub unit_state: Option<String>,
 }
@@ -142,13 +176,16 @@ impl SubsystemStatus {
         )
     }
 
-    /// Whether `revision` is what was applied last.
-    pub(super) fn is_at(&self, revision: u64) -> bool {
-        self.applied_revision == Some(revision)
+    /// Whether the last change of its input is applied, with `desired` the revision of the
+    /// Desired State.
+    pub fn is_current(&self, desired: u64) -> bool {
+        let needed = self.input_revision.unwrap_or(desired);
+        self.applied_revision
+            .is_some_and(|applied| applied >= needed)
     }
 
     /// The unit state, if it is one in which the service does not serve.
-    fn inactive_unit_state(&self) -> Option<&str> {
+    pub fn inactive_unit_state(&self) -> Option<&str> {
         let serving = ["active", "reloading", "refreshing"];
         self.unit_state
             .as_deref()
@@ -165,12 +202,14 @@ pub enum ApplyResult {
     Failed,
     /// Failed, and the previous configuration is live again.
     RolledBack,
+    /// The host is not set up for the subsystem, so there is nothing to apply.
+    NotSetUp,
     /// A value from a newer daemon. Never produced, only read.
     #[serde(other)]
     Unknown,
 }
 
-/// Number of routes in each state. All zero until routes can be registered.
+/// Number of routes in each state. Health is not probed yet, so a served Route is `pending`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RouteCounts {
@@ -201,6 +240,10 @@ pub enum WarningId {
     UnitNotActive,
     /// Derived: a subsystem has not applied the current revision.
     RevisionBehind,
+    /// Derived: a site of the user takes the place of a Zone's page for unknown names.
+    SiteReplacesPage,
+    /// Derived: the user's Caddyfile cannot be checked before a change is applied.
+    CaddyfileUnchecked,
     /// Raised by the owner: devices may hold the old address.
     AddressChangedRecently,
     /// Raised by the owner: the changed `config.toml` is invalid and the previous one is in use.
@@ -226,6 +269,8 @@ impl WarningId {
             | Self::StateNotSaved => true,
             Self::ConfiguredInterfaceUnusable
             | Self::RevisionBehind
+            | Self::SiteReplacesPage
+            | Self::CaddyfileUnchecked
             | Self::AddressChangedRecently
             | Self::ConfigReloadFailed
             | Self::NetworkUnreadable
@@ -298,6 +343,8 @@ impl StatusPublisher {
             address_notice: None,
             zones: Vec::new(),
             subsystems: Subsystems::default(),
+            routes: RouteCounts::default(),
+            caddyfile: CaddyfileNotes::default(),
             raised: Vec::new(),
         };
         let sender = watch::Sender::new(Arc::new(facts.snapshot()));
@@ -335,6 +382,8 @@ pub struct StatusFacts {
     address_notice: Option<String>,
     zones: Vec<Hostname>,
     subsystems: Subsystems,
+    routes: RouteCounts,
+    caddyfile: CaddyfileNotes,
     raised: Vec<Warning>,
 }
 
@@ -344,6 +393,21 @@ impl StatusFacts {
         self.revision = revision;
         self.zones = zones.into_iter().collect();
         self.zones.sort();
+    }
+
+    /// Records the revision at which what `subsystem` renders from last changed.
+    pub fn set_input_revision(&mut self, subsystem: SubsystemId, revision: u64) {
+        self.subsystems.get_mut(subsystem).input_revision = Some(revision);
+    }
+
+    /// Records how many Routes are in each state.
+    pub fn set_route_counts(&mut self, routes: RouteCounts) {
+        self.routes = routes;
+    }
+
+    /// Records what the last run of the proxy found out about the user's Caddyfile.
+    pub fn set_caddyfile_notes(&mut self, notes: CaddyfileNotes) {
+        self.caddyfile = notes;
     }
 
     /// Records the selected Advertised Address.
@@ -366,11 +430,31 @@ impl StatusFacts {
         status.artifact_hash = Some(artifact_hash.into());
         status.last_result = Some(ApplyResult::Applied);
         status.last_error = None;
+        status.failed_revision = None;
+    }
+
+    /// Records that the host is not set up for `subsystem`, which therefore has nothing left to do
+    /// for `revision`. It has no artifact, and its unit is of no concern.
+    pub fn record_not_set_up(&mut self, subsystem: SubsystemId, revision: u64) {
+        let status = self.subsystems.get_mut(subsystem);
+        status.applied_revision = Some(revision);
+        status.artifact_hash = None;
+        status.last_result = Some(ApplyResult::NotSetUp);
+        status.last_error = None;
+        status.failed_revision = None;
+        status.unit_state = None;
     }
 
     /// Records a failed apply. The applied revision stays what it was.
-    pub fn record_failed(&mut self, subsystem: SubsystemId, error: DaemonError, rolled_back: bool) {
+    pub fn record_failed(
+        &mut self,
+        subsystem: SubsystemId,
+        revision: u64,
+        error: DaemonError,
+        rolled_back: bool,
+    ) {
         let status = self.subsystems.get_mut(subsystem);
+        status.failed_revision = Some(revision);
         status.last_result = Some(if rolled_back {
             ApplyResult::RolledBack
         } else {
@@ -410,14 +494,17 @@ impl StatusFacts {
             node: self.node.clone(),
             zones: self.zone_statuses(),
             subsystems: self.subsystems.clone(),
-            routes: RouteCounts::default(),
+            routes: self.routes,
             warnings,
         }
     }
 
     fn daemon_state(&self, warnings: &[Warning]) -> DaemonState {
         let up_to_date = self.node.advertised_address.is_some()
-            && self.subsystems.iter().all(|(_, s)| s.is_at(self.revision));
+            && self
+                .subsystems
+                .expected()
+                .all(|(_, s)| s.is_current(self.revision));
         if warnings.iter().any(|warning| warning.id.degrades()) {
             DaemonState::Degraded
         } else if up_to_date {
@@ -431,17 +518,34 @@ impl StatusFacts {
         let subsystem = &self.subsystems.dns;
         let dns = if subsystem.failed() || subsystem.inactive_unit_state().is_some() {
             ZoneDnsState::Failed
-        } else if subsystem.is_at(self.revision) {
+        } else if subsystem.is_current(self.revision) {
             ZoneDnsState::Applied
         } else {
             ZoneDnsState::Pending
         };
+        let proxy = self.zone_proxy_state();
         let status = |name: &Hostname| ZoneStatus {
             name: name.clone(),
             advertised_address: self.node.advertised_address,
             dns,
+            proxy,
         };
         self.zones.iter().map(status).collect()
+    }
+
+    /// The same for every Zone, since one file serves them all.
+    fn zone_proxy_state(&self) -> Option<ZoneProxyState> {
+        let proxy = &self.subsystems.proxy;
+        proxy.input_revision?;
+        Some(if proxy.failed() || proxy.inactive_unit_state().is_some() {
+            ZoneProxyState::Failed
+        } else if proxy.last_result == Some(ApplyResult::NotSetUp) {
+            ZoneProxyState::NotSetUp
+        } else if proxy.is_current(self.revision) {
+            ZoneProxyState::Applied
+        } else {
+            ZoneProxyState::Pending
+        })
     }
 
     fn warnings(&self) -> Vec<Warning> {
@@ -454,7 +558,7 @@ impl StatusFacts {
         if let Some(notice) = &self.address_notice {
             add(WarningId::ConfiguredInterfaceUnusable, notice.clone());
         }
-        for (id, subsystem) in self.subsystems.iter() {
+        for (id, subsystem) in self.subsystems.expected() {
             if let Some(error) = &subsystem.last_error {
                 add(
                     WarningId::ApplyFailed,
@@ -467,8 +571,8 @@ impl StatusFacts {
                     format!("{id}: the service is {state}"),
                 );
             }
-            if !subsystem.is_at(self.revision) {
-                let desired = self.revision;
+            if !subsystem.is_current(self.revision) {
+                let desired = subsystem.input_revision.unwrap_or(self.revision);
                 let message = match subsystem.applied_revision {
                     Some(applied) => {
                         format!("{id}: applied revision {applied} is behind desired {desired}")
@@ -478,7 +582,37 @@ impl StatusFacts {
                 add(WarningId::RevisionBehind, message);
             }
         }
+        for zone in &self.caddyfile.replaced_pages {
+            add(
+                WarningId::SiteReplacesPage,
+                format!(
+                    "your site *.{zone} replaces the page for unknown names in {zone}; Routes \
+                     with an exact name keep working"
+                ),
+            );
+        }
+        for name in &self.caddyfile.refused_pages {
+            add(
+                WarningId::SiteReplacesPage,
+                format!(
+                    "{name} has no page for unknown names, because Caddy refuses it beside your \
+                     Caddyfile"
+                ),
+            );
+        }
+        if let Some(error) = &self.caddyfile.unchecked {
+            add(WarningId::CaddyfileUnchecked, error.message.clone());
+        }
         warnings.sort_by_key(|warning| warning.id);
+        // There is one warning per id, also if there is more than one reason for it.
+        warnings.dedup_by(|next, first| {
+            let same = next.id == first.id;
+            if same {
+                first.message.push_str("; ");
+                first.message.push_str(&next.message);
+            }
+            same
+        });
         warnings
     }
 }
@@ -556,16 +690,29 @@ mod tests {
                     "degraded_reason": null,
                 },
                 "zones": [
-                    { "name": "app.a.test", "advertised_address": LAN, "dns": "applied" },
-                    { "name": "app.b.test", "advertised_address": LAN, "dns": "applied" },
+                    { "name": "app.a.test", "advertised_address": LAN, "dns": "applied",
+                      "proxy": null },
+                    { "name": "app.b.test", "advertised_address": LAN, "dns": "applied",
+                      "proxy": null },
                 ],
                 "subsystems": {
                     "dns": {
                         "applied_revision": 4,
+                        "input_revision": null,
+                        "failed_revision": null,
                         "artifact_hash": "abc",
                         "last_result": "applied",
                         "last_error": null,
                         "unit_state": "active",
+                    },
+                    "proxy": {
+                        "applied_revision": null,
+                        "input_revision": null,
+                        "failed_revision": null,
+                        "artifact_hash": null,
+                        "last_result": null,
+                        "last_error": null,
+                        "unit_state": null,
                     },
                 },
                 "routes": { "pending": 0, "healthy": 0, "unhealthy": 0, "failed": 0 },
@@ -615,7 +762,7 @@ mod tests {
             let mut publisher = ready();
             publisher.update(|facts| {
                 facts.set_desired(5, [zone("a.test")]);
-                facts.record_failed(DNS, error(), rolled_back);
+                facts.record_failed(DNS, 5, error(), rolled_back);
             });
             let snapshot = latest(&publisher);
             let dns = &snapshot.subsystems.dns;
@@ -623,12 +770,14 @@ mod tests {
             assert_eq!(dns.artifact_hash.as_deref(), Some("abc"));
             assert_eq!(dns.last_result, Some(result));
             assert_eq!(dns.last_error, Some(error()));
+            assert_eq!(dns.failed_revision, Some(5));
             assert_eq!(snapshot.zones[0].dns, ZoneDnsState::Failed);
 
             publisher.update(|facts| facts.record_applied(DNS, 5, "def"));
             let snapshot = latest(&publisher);
             assert_eq!(snapshot.daemon.state, DaemonState::Ready);
             assert_eq!(snapshot.subsystems.dns.last_error, None);
+            assert_eq!(snapshot.subsystems.dns.failed_revision, None);
         }
     }
 
@@ -653,7 +802,7 @@ mod tests {
                 },
             ),
             (WarningId::ApplyFailed, DaemonState::Degraded, |facts| {
-                facts.record_failed(DNS, error(), true);
+                facts.record_failed(DNS, 4, error(), true);
             }),
             (WarningId::UnitNotActive, DaemonState::Degraded, |facts| {
                 facts.set_unit_state(DNS, Some("failed".into()));
@@ -748,6 +897,110 @@ mod tests {
         assert_eq!(snapshot.daemon, current.daemon);
         assert_eq!(snapshot.subsystems, Subsystems::default());
         assert_eq!(snapshot.routes, RouteCounts::default());
+    }
+
+    /// A CLI of Milestone 1 knows neither the proxy nor `input_revision`.
+    #[test]
+    fn an_older_cli_can_read_the_status() {
+        #[derive(Deserialize)]
+        struct Old {
+            subsystems: OldSubsystems,
+        }
+        #[derive(Deserialize)]
+        struct OldSubsystems {
+            dns: OldStatus,
+        }
+        #[derive(Deserialize)]
+        struct OldStatus {
+            applied_revision: Option<u64>,
+        }
+
+        let mut publisher = ready();
+        publisher.update(|facts| {
+            facts.set_input_revision(SubsystemId::Proxy, 4);
+            facts.record_failed(SubsystemId::Proxy, 4, error(), false);
+        });
+        let json = serde_json::to_value(&*latest(&publisher)).unwrap();
+        let old: Old = serde_json::from_value(json).unwrap();
+        assert_eq!(old.subsystems.dns.applied_revision, Some(4));
+    }
+
+    #[test]
+    fn a_subsystem_is_current_once_its_own_last_change_is_applied() {
+        let mut publisher = ready();
+        publisher.update(|facts| {
+            facts.set_input_revision(DNS, 4);
+            facts.set_input_revision(SubsystemId::Proxy, 6);
+            facts.set_desired(6, [zone("a.test")]);
+        });
+        let snapshot = latest(&publisher);
+        assert_eq!(snapshot.daemon.state, DaemonState::Reconciling);
+        assert_eq!(snapshot.zones[0].dns, ZoneDnsState::Applied);
+        let messages: Vec<_> = snapshot.warnings.iter().map(|w| &w.message).collect();
+        assert_eq!(messages, ["proxy: revision 6 is not applied yet"]);
+
+        publisher.update(|facts| facts.record_applied(SubsystemId::Proxy, 6, "def"));
+        assert_eq!(latest(&publisher).daemon.state, DaemonState::Ready);
+    }
+
+    #[test]
+    fn each_zone_has_the_state_of_the_proxy() {
+        type Record = fn(&mut StatusFacts);
+        const PROXY: SubsystemId = SubsystemId::Proxy;
+        let cases: [(ZoneProxyState, Record); 5] = [
+            (ZoneProxyState::Pending, |_| {}),
+            (ZoneProxyState::Applied, |facts| {
+                facts.record_applied(PROXY, 4, "def");
+            }),
+            (ZoneProxyState::NotSetUp, |facts| {
+                facts.record_not_set_up(PROXY, 4);
+            }),
+            (ZoneProxyState::Failed, |facts| {
+                facts.record_failed(PROXY, 4, error(), true);
+            }),
+            (ZoneProxyState::Failed, |facts| {
+                facts.record_applied(PROXY, 4, "def");
+                facts.set_unit_state(PROXY, Some("failed".into()));
+            }),
+        ];
+        for (state, record) in cases {
+            let mut publisher = ready();
+            publisher.update(|facts| {
+                facts.set_input_revision(PROXY, 4);
+                record(facts);
+            });
+            let snapshot = latest(&publisher);
+            assert_eq!(snapshot.zones[0].proxy, Some(state));
+            assert_eq!(snapshot.zones[0].dns, ZoneDnsState::Applied);
+        }
+    }
+
+    #[test]
+    fn what_the_caddyfile_does_is_a_warning_that_does_not_degrade() {
+        let mut publisher = ready();
+        publisher.update(|facts| {
+            facts.set_caddyfile_notes(CaddyfileNotes {
+                unchecked: Some(DaemonError::new(ErrorCode::ApplyFailed, "relative path")),
+                replaced_pages: ["a.test".parse().unwrap()].into(),
+                refused_pages: ["*.b.test".to_owned()].into(),
+            });
+        });
+        let snapshot = latest(&publisher);
+        assert_eq!(snapshot.daemon.state, DaemonState::Ready);
+        assert_eq!(
+            warning_ids(&snapshot),
+            [WarningId::SiteReplacesPage, WarningId::CaddyfileUnchecked]
+        );
+        let replaced = &snapshot.warnings[0].message;
+        assert!(
+            replaced.contains("your site *.a.test replaces"),
+            "{replaced}"
+        );
+        assert!(replaced.contains("*.b.test has no page"), "{replaced}");
+        assert_eq!(snapshot.warnings[1].message, "relative path");
+
+        publisher.update(|facts| facts.set_caddyfile_notes(CaddyfileNotes::default()));
+        assert_eq!(latest(&publisher).warnings, []);
     }
 
     #[test]

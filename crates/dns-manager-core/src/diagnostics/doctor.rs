@@ -15,6 +15,8 @@ use tokio::sync::watch;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
+mod caddy;
+
 use super::port_53::{Claims, Demand, list, look_hint};
 use super::port_owner::{self, PortHolder};
 use super::status::{StatusSnapshot, SubsystemStatus, WarningId};
@@ -28,7 +30,8 @@ use crate::domain::hostname::Hostname;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::net::NetworkSnapshot;
 use crate::paths::Paths;
-use crate::reconcile::NetworkSource;
+use crate::proxy::proof::Proof;
+use crate::reconcile::{NetworkSource, Routes};
 use crate::service::traits::{UnitController, UnitState};
 use crate::service::units;
 
@@ -100,6 +103,10 @@ pub struct Doctor {
     pub config: watch::Receiver<Arc<Config>>,
     /// Should give up after [`Doctor::ANSWER_TIMEOUT`].
     pub verifier: Verifier,
+    /// What became of the stored Routes.
+    pub routes: watch::Receiver<Arc<Routes>>,
+    /// Should give up after [`Doctor::ANSWER_TIMEOUT`].
+    pub proof: Proof,
 }
 
 impl Doctor {
@@ -119,13 +126,14 @@ impl Doctor {
             facts = self.gather().await;
         }
         // Facts from before and after a change contradict each other without anything being wrong.
-        let pending = is_pending(&facts) || self.is_outdated(&facts).await;
-        self.judge(&facts, pending)
+        let outdated = self.is_outdated(&facts).await;
+        self.judge(&facts, outdated)
     }
 
     async fn gather(&self) -> Facts {
         let status = self.status.borrow().clone();
         let config = self.config.borrow().clone();
+        let routes = self.routes.borrow().clone();
         let (
             dnsmasq,
             caddy,
@@ -138,6 +146,9 @@ impl Doctor {
             drop_in,
             files,
             socket,
+            web_holders,
+            imports,
+            caddy_file,
         ) = tokio::join!(
             self.unit(units::DNSMASQ),
             self.unit(units::CADDY),
@@ -161,6 +172,13 @@ impl Doctor {
                 "looking up the group of the control socket",
                 self.socket_group(&config.access.socket_group)
             ),
+            self.read("looking for the users of ports 80 and 443", |doctor| {
+                caddy::web_holders(&doctor.paths)
+            }),
+            self.read("reading the Caddyfile", |doctor| {
+                caddy::imports_the_caddy_file(&doctor.paths)
+            }),
+            fact("looking at the Caddy file", self.caddy_file(&status)),
         );
         Facts {
             status,
@@ -176,6 +194,10 @@ impl Doctor {
             drop_in,
             files,
             socket,
+            routes,
+            web_holders,
+            imports,
+            caddy_file,
         }
     }
 
@@ -188,21 +210,35 @@ impl Doctor {
         {
             return true;
         }
+        let caddy_file = self.read("reading the Caddy file", |doctor| {
+            caddy::live_file(&doctor.paths)
+        });
+        if let (Ok(then), Ok(Ok(now))) = (
+            &facts.caddy_file,
+            timeout(RECHECK_TIMEOUT, caddy_file).await,
+        ) && then.live != now
+        {
+            return true;
+        }
         let (then, now) = (&facts.status, self.status.borrow().clone());
         then.daemon.revision != now.daemon.revision
             || then.node.advertised_address != now.node.advertised_address
             || then.zones != now.zones
             || then.subsystems != now.subsystems
             || facts.config != *self.config.borrow()
+            || facts.routes != *self.routes.borrow()
     }
 
     /// `pending` means that differences are to be expected, and settle by themselves.
-    fn judge(&self, facts: &Facts, pending: bool) -> DoctorReport {
+    fn judge(&self, facts: &Facts, outdated: bool) -> DoctorReport {
+        let pending = outdated || is_pending(facts);
+        // What Caddy has yet to do is of no concern to DNS, and the other way round.
+        let proxy_pending = outdated || caddy::is_pending(facts);
         let status = &facts.status;
         let checks = vec![
-            check("packages", |found| check_packages(found, &facts.packages)),
+            check("packages", |found| check_packages(found, facts)),
             check("units", |found| {
-                check_units(found, facts, pending);
+                check_units(found, facts, pending, proxy_pending);
             }),
             check("port-53", |found| check_port(found, facts, pending)),
             check("dropin-hash", |found| {
@@ -215,6 +251,15 @@ impl Doctor {
             check("state", |found| check_state(found, status, &self.paths)),
             check("config", |found| check_config(found, facts)),
             check("address", |found| check_address(found, facts)),
+            check("ports-80-443", |found| {
+                caddy::check_ports(found, facts, proxy_pending);
+            }),
+            check("caddy-import", |found| {
+                caddy::check_import(found, facts, proxy_pending);
+            }),
+            check("routes", |found| {
+                caddy::check_routes(found, facts, proxy_pending)
+            }),
         ];
         DoctorReport {
             severity: checks
@@ -311,6 +356,12 @@ struct Facts {
     drop_in: Result<LiveDropIn>,
     files: Result<ConfigFiles>,
     socket: Result<SocketGroup>,
+    routes: Arc<Routes>,
+    /// Who listens on port 80 or 443.
+    web_holders: Result<Vec<PortHolder>>,
+    /// Whether the Caddyfile imports the Caddy file.
+    imports: Result<bool>,
+    caddy_file: Result<caddy::CaddyFacts>,
 }
 
 enum SocketGroup {
@@ -372,6 +423,10 @@ impl Findings {
     /// The summary if nothing is wrong.
     fn pass(&mut self, summary: impl Into<String>) {
         self.good = summary.into();
+    }
+
+    fn report(&mut self, severity: Severity, summary: impl Into<String>, hint: impl Into<String>) {
+        self.problems.push((severity, summary.into(), hint.into()));
     }
 
     fn warn(&mut self, summary: impl Into<String>, hint: impl Into<String>) {
@@ -444,13 +499,13 @@ fn is_pending(facts: &Facts) -> bool {
 
 fn is_unapplied(status: &StatusSnapshot) -> bool {
     let dns = &status.subsystems.dns;
-    !dns.failed() && !dns.is_at(status.daemon.revision)
+    !dns.failed() && !dns.is_current(status.daemon.revision)
 }
 
 // ---- checks ----
 
-fn check_packages(found: &mut Findings, packages: &Result<Vec<Package>>) {
-    let packages = match packages {
+fn check_packages(found: &mut Findings, facts: &Facts) {
+    let packages = match &facts.packages {
         Ok(packages) => packages,
         Err(error) => return found.unknown(error),
     };
@@ -470,23 +525,35 @@ fn check_packages(found: &mut Findings, packages: &Result<Vec<Package>>) {
                 "polkit is not installed, so the daemon may not restart dnsmasq",
                 "run `sudo pacman -S polkit`",
             ),
+            "caddy" if !facts.routes.routes.is_empty() => found.fail(
+                "caddy is not installed, so no Route is served",
+                "run `sudo pacman -S caddy`, then `sudo dns-manager bootstrap`",
+            ),
             // Nothing needs the others yet.
             _ => {}
         }
     }
 }
 
-fn check_units(found: &mut Findings, facts: &Facts, pending: bool) {
+fn check_units(found: &mut Findings, facts: &Facts, pending: bool, proxy_pending: bool) {
     let unit = units::DNSMASQ;
     let caddy = match &facts.caddy {
         Ok(state) if !state.is_installed() => "not installed".to_owned(),
         Ok(state) => state.active.clone(),
         Err(_) => "in an unknown state".to_owned(),
     };
-    found.pass(format!(
-        "{unit} is active and enabled; {} is {caddy}, which does not matter yet",
-        units::CADDY
-    ));
+    if facts.routes.routes.is_empty() {
+        found.pass(format!(
+            "{unit} is active and enabled; {} is {caddy}, which does not matter yet",
+            units::CADDY
+        ));
+    } else {
+        found.pass(format!(
+            "{unit} and {} are active and enabled",
+            units::CADDY
+        ));
+        caddy::check_unit(found, facts, proxy_pending);
+    }
     // It is not installed as a unit where somebody develops it.
     let daemon = facts.daemon.as_ref().ok().filter(|d| d.is_installed());
     if daemon.is_some_and(|daemon| !daemon.enabled) {
@@ -743,8 +810,15 @@ fn check_answers(found: &mut Findings, answers: &Result<Answers>, failed: bool, 
 fn check_state(found: &mut Findings, status: &StatusSnapshot, paths: &Paths) {
     let revision = status.daemon.revision;
     let dns = &status.subsystems.dns;
+    let proxy = &status.subsystems.proxy;
+    // What the proxy has not applied is up to the `caddy-import` and `routes` checks.
+    let applied = if proxy.input_revision.is_none() || proxy.is_current(revision) {
+        format!("revision {revision} is applied")
+    } else {
+        format!("dnsmasq is up to date with revision {revision}")
+    };
     found.pass(format!(
-        "the state was loaded without repair, and revision {revision} is applied"
+        "the state was loaded without repair, and {applied}"
     ));
     for warning in &status.warnings {
         match warning.id {
@@ -769,7 +843,7 @@ fn check_state(found: &mut Findings, status: &StatusSnapshot, paths: &Paths) {
             None => (String::new(), LOG.to_owned()),
         };
         // The error can be older than the revision.
-        let consequence = if dns.is_at(revision) {
+        let consequence = if dns.is_current(revision) {
             String::new()
         } else {
             format!("revision {revision} is not applied: ")

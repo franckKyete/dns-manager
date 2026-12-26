@@ -1,6 +1,7 @@
 //! Swaps the drop-in into place, restarts dnsmasq, and rolls back.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::task::spawn_blocking;
@@ -10,10 +11,11 @@ use super::render::{DropIn, Forwarding};
 use super::validate::SyntaxCheck;
 use super::verify::Verifier;
 use crate::bootstrap;
+use crate::config::NetworkConfig;
 use crate::error::{DaemonError, ErrorCode, Result};
 use crate::events::SubsystemId;
 use crate::paths::Paths;
-use crate::reconcile::pipeline::{Artifact, DesiredState, Subsystem};
+use crate::reconcile::pipeline::{Artifact, DesiredState, Rendered, Subsystem};
 use crate::service::traits::UnitController;
 use crate::service::units;
 
@@ -84,7 +86,18 @@ impl Subsystem for DnsManager {
         SubsystemId::Dns
     }
 
-    async fn render(&self, desired: &DesiredState) -> Result<Artifact> {
+    fn input_changed(&self, before: &DesiredState, after: &DesiredState) -> bool {
+        before.advertised_address != after.advertised_address
+            || before.zones != after.zones
+            || before.dns != after.dns
+    }
+
+    /// Every apply is a restart, and systemd limits how often a unit may start.
+    fn min_interval(&self, network: &NetworkConfig) -> Duration {
+        network.min_apply_interval
+    }
+
+    async fn render(&self, desired: &DesiredState) -> Result<Rendered> {
         let upstreams = desired.dns.upstreams.clone();
         let paths = self.paths.clone();
         let forwarding = blocking(move || Forwarding::resolve(&upstreams, &paths)).await?;
@@ -94,7 +107,7 @@ impl Subsystem for DnsManager {
             forwarding,
             ttl: desired.dns.record_ttl,
         };
-        Ok(Artifact::new(drop_in.render()))
+        Ok(Artifact::new(drop_in.render()).into())
     }
 
     async fn is_live(&self, artifact: &Artifact) -> Result<bool> {

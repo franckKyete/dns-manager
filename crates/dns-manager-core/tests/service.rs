@@ -61,6 +61,11 @@ async fn scripted_failures_apply_once_per_action_and_unit() {
     assert_eq!(late.code, ErrorCode::Timeout);
     units.restart(DNSMASQ).await.unwrap();
 
+    let caddy = job_failed(UnitAction::ReloadOrRestart, CADDY);
+    let hint = caddy.hint.unwrap();
+    assert!(hint.contains("10 times in 4 hours"), "{hint}");
+    assert!(!hint.contains("10 seconds"), "{hint}");
+
     units.fail_next_query(DNSMASQ, timed_out(UnitAction::Restart, DNSMASQ));
     units.unit_state(DNSMASQ).await.unwrap_err();
     units.unit_state(DNSMASQ).await.unwrap();

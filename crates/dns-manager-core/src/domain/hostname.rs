@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 const MAX_NAME: usize = 253;
-const MAX_LABEL: usize = 63;
+pub(super) const MAX_LABEL: usize = 63;
 
 /// A lowercase DNS name with at least two labels.
 ///
@@ -19,6 +19,19 @@ pub struct Hostname(String);
 impl Hostname {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Refuses a label that starts with `xn--` and is not the encoding of a name. Caddy loads no
+    /// configuration that serves such a name, so it must not become a Route or a Zone.
+    ///
+    /// Not a rule of parsing: a state that already holds such a name still has to load.
+    pub fn check_idna(&self) -> Result<(), HostnameError> {
+        let undecodable =
+            |label: &str| label.starts_with("xn--") && idna::domain_to_unicode(label).1.is_err();
+        if self.0.split('.').any(undecodable) {
+            return Err(HostnameError::UndecodableLabel);
+        }
+        Ok(())
     }
 }
 
@@ -41,6 +54,8 @@ pub enum HostnameError {
     InvalidCharacter,
     #[error("the last label must not be all digits")]
     NumericTopLevel,
+    #[error("a label that starts with `xn--` must be a valid encoding of a name")]
+    UndecodableLabel,
 }
 
 impl FromStr for Hostname {
@@ -139,6 +154,21 @@ mod tests {
             (&long_name, HostnameError::TooLong),
         ] {
             assert_eq!(name.parse::<Hostname>(), Err(expected), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn an_xn_label_has_to_decode() {
+        for (name, decodes) in [
+            ("xn--mnchen-3ya.test", true),
+            ("api.xn--ls8h.test", true),
+            ("ab--cd.test", true),
+            ("xn--zzzzzzzz.test", false),
+            ("api.xn--99999999999.test", false),
+            ("xn--a.test", false),
+        ] {
+            let name: Hostname = name.parse().unwrap();
+            assert_eq!(name.check_idna().is_ok(), decodes, "{name}");
         }
     }
 

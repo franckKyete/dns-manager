@@ -7,7 +7,7 @@ use std::time::Duration;
 use globset::Glob;
 
 use super::load::Problem;
-use super::model::{Config, DnsConfig, NetworkConfig, Upstreams, ZoneConfig};
+use super::model::{Config, DnsConfig, NetworkConfig, PortsConfig, Upstreams, ZoneConfig};
 
 /// Upper bound of the quiet window (ADR-0004).
 const MAX_DEBOUNCE: Duration = Duration::from_secs(10);
@@ -20,13 +20,16 @@ const MIN_APPLY_INTERVAL: Duration = Duration::from_secs(5);
 const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Leaves room for the longest name the daemon adds to a Zone, `status.<zone>`.
-const MAX_ZONE_NAME: usize = 253 - "status.".len();
+pub(crate) const MAX_ZONE_NAME: usize = 253 - "status.".len();
 /// Largest TTL RFC 2181 allows.
 const MAX_TTL: u32 = i32::MAX as u32;
 /// `IFNAMSIZ` without the terminating NUL.
 const MAX_INTERFACE_NAME: usize = 15;
 /// Generous for a pattern over interface names, and too short to exhaust the glob compiler.
 const MAX_GLOB: usize = 64;
+
+/// Below this only root can listen, which an app under development does not.
+const MIN_PORT: u16 = 1024;
 
 /// Returns every problem that parsing alone cannot find.
 pub(super) fn validate(config: &Config) -> Vec<Problem> {
@@ -38,6 +41,7 @@ pub(super) fn validate(config: &Config) -> Vec<Problem> {
         &mut problems,
     );
     validate_zones(&config.zones, &mut problems);
+    validate_ports(&config.ports, &mut problems);
     let network = &config.network;
     let lifecycle = &config.lifecycle;
     for (key, value, shortest, longest) in [
@@ -176,11 +180,28 @@ fn validate_zones(zones: &[ZoneConfig], problems: &mut Vec<Problem>) {
                 format!("must be at most {MAX_ZONE_NAME} characters"),
             ));
         }
+        if let Err(reason) = zone.name.check_idna() {
+            problems.push(Problem::new(format!("zones[{index}].name"), reason));
+        }
         if !seen.insert(&zone.name) {
             problems.push(Problem::new(
                 format!("zones[{index}].name"),
                 format!("`{}` is already declared", zone.name),
             ));
+        }
+    }
+}
+
+fn validate_ports(ports: &PortsConfig, problems: &mut Vec<Problem>) {
+    let [first, last] = ports.range;
+    if first < MIN_PORT || first > last {
+        let message = format!("must be a first and a last port, in order, from {MIN_PORT} on");
+        problems.push(Problem::new("ports.range", message));
+    }
+    for (index, port) in ports.reserved.iter().enumerate() {
+        if *port == 0 {
+            let key = format!("ports.reserved[{index}]");
+            problems.push(Problem::new(key, "must not be 0"));
         }
     }
 }

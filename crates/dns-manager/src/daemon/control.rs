@@ -21,6 +21,7 @@ use axum::routing::{get, post};
 use dns_manager_core::accounts;
 use dns_manager_core::diagnostics::status::StatusSnapshot;
 use dns_manager_core::error::{DaemonError, ErrorCode, Result};
+use dns_manager_core::reconcile::ReconcilerHandle;
 use futures::FutureExt;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::server::conn::http1;
@@ -37,7 +38,10 @@ use tokio_util::task::TaskTracker;
 
 use super::access::{Access, LOOKUP_TIMEOUT, Role};
 use super::doctor::SharedDoctor;
+use super::ports;
 use super::reload::Reloader;
+use super::routes;
+use super::zones;
 use crate::api::{self, VersionReport};
 
 const SOCKET_MODE: u32 = 0o660;
@@ -268,6 +272,8 @@ pub struct Api {
     pub status: watch::Receiver<Arc<StatusSnapshot>>,
     pub doctor: SharedDoctor,
     pub reloader: Reloader,
+    /// For changes of the Desired State, and to wait until they are applied.
+    pub reconciler: ReconcilerHandle,
 }
 
 impl Api {
@@ -277,7 +283,10 @@ impl Api {
             .route(api::STATUS, get(status))
             .route(api::DOCTOR, get(doctor))
             .route(api::RELOAD, post(reload))
-            .route(api::VERSION, get(version));
+            .route(api::VERSION, get(version))
+            .merge(routes::router())
+            .merge(zones::router())
+            .merge(ports::router());
         guarded(routes, self.access.clone()).with_state(self)
     }
 }
@@ -350,11 +359,11 @@ async fn guard(
         })
 }
 
-fn invalid(message: impl Into<String>) -> DaemonError {
+pub(super) fn invalid(message: impl Into<String>) -> DaemonError {
     DaemonError::new(ErrorCode::InvalidRequest, message)
 }
 
-fn respond(result: Result<impl Serialize>) -> Response {
+pub(super) fn respond(result: Result<impl Serialize>) -> Response {
     match result.and_then(|data| api::success(&data)) {
         Ok(envelope) => json(StatusCode::OK, envelope),
         Err(error) => fail(&error),
@@ -380,12 +389,17 @@ fn json(status: StatusCode, envelope: String) -> Response {
 /// Only a transport signal. Clients go by the code.
 fn http_status(code: ErrorCode) -> StatusCode {
     match code {
-        ErrorCode::InvalidRequest | ErrorCode::InvalidHostname => StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidRequest | ErrorCode::InvalidHostname | ErrorCode::Unsupported => {
+            StatusCode::BAD_REQUEST
+        }
         ErrorCode::Forbidden | ErrorCode::UpstreamForbidden => StatusCode::FORBIDDEN,
         ErrorCode::NotFound | ErrorCode::ZoneNotManaged => StatusCode::NOT_FOUND,
-        ErrorCode::AlreadyRunning | ErrorCode::NameTaken | ErrorCode::NameReserved => {
-            StatusCode::CONFLICT
-        }
+        ErrorCode::AlreadyRunning
+        | ErrorCode::NameTaken
+        | ErrorCode::NameReserved
+        | ErrorCode::SiteConflict
+        | ErrorCode::PortConflict
+        | ErrorCode::PortUnavailable => StatusCode::CONFLICT,
         ErrorCode::InvalidConfig => StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::DaemonUnreachable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Timeout => StatusCode::GATEWAY_TIMEOUT,
