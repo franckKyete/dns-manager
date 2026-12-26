@@ -202,17 +202,42 @@ impl RouteCheck {
             Err(AdaptError::Failed(error)) => return Err(error),
             Err(AdaptError::Rejected(_)) => {}
         }
-        for (zone, tls, names) in pages {
+        for (zone, tls, names) in &pages {
             for name in names {
-                let alone = page_site(zone, tls, std::slice::from_ref(&name), sites);
+                let alone = page_site(zone, *tls, std::slice::from_ref(name), sites);
                 match self.adapt_copy(caddyfile, Some(&alone)).await {
                     Ok(_) => {}
                     Err(AdaptError::Failed(error)) => return Err(error),
                     Err(AdaptError::Rejected(_)) => {
-                        refused.insert(name);
+                        refused.insert(name.clone());
                     }
                 }
             }
+        }
+        // Names that each pass alone can still clash: two sites of the user that get their
+        // certificates in different ways take only one of them each. Then they are added one at a
+        // time, and the one that breaks the file is refused.
+        let mut accepted = String::new();
+        for (zone, tls, names) in &pages {
+            let mut kept = Vec::new();
+            let mut page = String::new();
+            let passed: Vec<_> = names
+                .iter()
+                .filter(|name| !refused.contains(*name))
+                .collect();
+            for name in passed {
+                kept.push(name.clone());
+                let candidate = page_site(zone, *tls, &kept, sites);
+                let all = format!("{accepted}{candidate}");
+                match self.adapt_copy(caddyfile, Some(&all)).await {
+                    Ok(_) => page = candidate,
+                    Err(AdaptError::Failed(error)) => return Err(error),
+                    Err(AdaptError::Rejected(_)) => {
+                        refused.extend(kept.pop());
+                    }
+                }
+            }
+            accepted.push_str(&page);
         }
         // All of them refused alone is a fault of the Caddyfile itself, not of these names.
         Ok(refused)

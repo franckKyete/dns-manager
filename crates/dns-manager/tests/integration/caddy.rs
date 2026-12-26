@@ -14,7 +14,7 @@ use crate::host::{
 use crate::lan::{HOST, Machine};
 use crate::sandbox::isolated;
 use crate::systemd::{CADDY, DAEMON, DNSMASQ, Job};
-use crate::web::{App, Response, WebSocket, fetch};
+use crate::web::{App, Response, WebSocket, fetch, fetch_with};
 
 const API: &str = "api.myapp.test";
 const WEB: &str = "web.myapp.test";
@@ -230,6 +230,97 @@ fn a_stopped_caddy_is_started_again_by_the_next_audit() {
         assert!(fetch(Machine::Host, &format!("https://{API}/")).is_err());
         wait_for_page(&format!("https://{API}/"), 200, "api saw");
         assert_eq!(host.systemd.state(CADDY).0, "active", "[caddy]");
+    });
+}
+
+/// Arch's unit allows 10 starts in 4 hours, and then refuses the administrator too.
+#[test]
+fn a_caddy_that_cannot_start_is_not_started_over_and_over() {
+    isolated(|host| {
+        host.audit_every(AUDIT);
+        host.set_up();
+        let _app = App::start(8081, "api");
+        register(host, API, 8081);
+
+        let repaired = fs::read_to_string(CADDYFILE).unwrap();
+        fs::write(CADDYFILE, format!("{repaired}\nbroken.test {{\n")).unwrap();
+        let before = host.systemd.starts(CADDY);
+        host.systemd.run(Job::Stop, CADDY);
+        let started = || host.systemd.starts(CADDY) - before;
+        eventually("[daemon] one start", APPLY_LIMIT, || match started() {
+            0 => Err("none".to_owned()),
+            _ => Ok(()),
+        });
+        // Audits and retries, also of a daemon that was restarted.
+        thread::sleep(AUDIT * 3);
+        host.systemd.run(Job::Restart, DAEMON);
+        thread::sleep(AUDIT * 3);
+        assert_eq!(started(), 1, "[caddy]");
+
+        // A user who asks over and over.
+        let args = ["register", WEB, "--port", "8081", "--json"];
+        for attempt in 0..8 {
+            let output = host.cli(User::Operator, &args);
+            let found = text(&output);
+            assert!(!output.status.success(), "[register {attempt}] {found}");
+            assert!(found.contains("reset-failed caddy"), "[register] {found}");
+        }
+        assert_eq!(started(), 6, "[caddy]");
+
+        // The administrator repairs and starts it, and the daemon applies the rest.
+        fs::write(CADDYFILE, repaired).unwrap();
+        host.systemd.run(Job::Start, CADDY);
+        // Rather than wait for the next retry, which by now is up to a minute away.
+        host.data(User::Admin, &["reload", "--json"]);
+        wait_for_route(host, WEB, "it applied", served);
+        assert_app(Machine::Device, WEB, "api");
+    });
+}
+
+/// Caddy adds no redirect for a name that a plain HTTP wildcard also matches.
+#[test]
+fn a_name_below_a_plain_http_wildcard_still_redirects_to_https() {
+    isolated(|host| {
+        const PLAIN: &str = "plain.test";
+        const SAFE: &str = "safe.plain.test";
+        host.set_up();
+        for (zone, tls) in [(PLAIN, "http-only"), (SAFE, "internal")] {
+            host.data(User::Admin, &["zone", "add", zone, "--tls", tls, "--json"]);
+        }
+        let url = format!("http://{SAFE}/path?q=1");
+        for from in [Machine::Host, Machine::Device] {
+            // The last `--write-out` wins, and `fetch` reads the status from its last line.
+            let write_out = ["--write-out", "\n%{redirect_url}\n%{http_code}"];
+            let response = fetch_with(from, &url, &write_out).unwrap();
+            assert_eq!(response.status, 308, "[caddy] {response:?}");
+            let target = format!("https://{SAFE}/path?q=1");
+            assert!(response.body.ends_with(&target), "[caddy] {response:?}");
+        }
+    });
+}
+
+/// `/etc/caddy` as some administrators have it, closed to everybody but Caddy.
+#[test]
+fn a_directory_of_caddy_that_the_daemon_may_not_enter_is_named() {
+    isolated(|host| {
+        host.set_up();
+        let status = std::process::Command::new("sh")
+            .args(["-c", "chown root:caddy /etc/caddy && chmod 0750 /etc/caddy"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let args = ["register", API, "--port", "8081", "--json"];
+        let output = host.cli(User::Operator, &args);
+        let found = text(&output);
+        assert!(!output.status.success(), "[register] {found}");
+        assert!(found.contains("may not look into"), "[register] {found}");
+        assert!(found.contains("chmod o+x /etc/caddy"), "[register] {found}");
+        let output = host.cli(User::Root, &["bootstrap", "--dry-run"]);
+        let found = text(&output);
+        assert!(
+            found.contains("may not enter /etc/caddy"),
+            "[bootstrap] {found}"
+        );
     });
 }
 

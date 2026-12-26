@@ -86,12 +86,24 @@ pub(super) fn render_without(
         }
     }
 
-    // A Route on a Zone's own name comes before that Zone.
-    let mut sites: BTreeMap<(&Hostname, bool), String> = blocks
+    // A Route on a Zone's own name comes before that Zone, and its redirect after both.
+    let mut sites: BTreeMap<(&Hostname, Kind), String> = blocks
         .iter()
-        .map(|(hostname, block)| ((hostname, false), block.clone()))
+        .map(|(hostname, block)| ((hostname, Kind::Route), block.clone()))
         .collect();
     let mut replaced_pages = BTreeSet::new();
+    let mut names = Names::default();
+    for hostname in blocks.keys() {
+        // It is served, so both are there.
+        let tls = zone_of(hostname, &desired.zones).map(|(_, tls)| tls);
+        let wildcard = desired.routes[hostname].options.wildcard;
+        if let Some(tls) = tls {
+            names.add(hostname, tls, hostname.to_string());
+            if wildcard {
+                names.add(hostname, tls, format!("*.{hostname}"));
+            }
+        }
+    }
     for (zone, tls) in &desired.zones {
         // A left out Route does not replace anything, so its name still has a page.
         let route = desired
@@ -103,8 +115,19 @@ pub(super) fn render_without(
         }
         let left_to_others =
             |address: &String| user.serves(address, *tls) || refused.contains(address);
-        if let Some(block) = zone_block(zone, *tls, route, &desired.zones, user, left_to_others) {
-            sites.insert((zone, true), block);
+        let addresses = zone_addresses(zone, route, &desired.zones, left_to_others);
+        if !addresses.is_empty() {
+            for address in &addresses {
+                names.add(zone, *tls, address.clone());
+            }
+            sites.insert((zone, Kind::Zone), page_site(zone, *tls, &addresses, user));
+        }
+    }
+    for (owner, name) in names.shadowed() {
+        if !user.serves(&name, TlsMode::HttpOnly) {
+            let block = sites.entry((owner, Kind::Redirect)).or_default();
+            let gap = if block.is_empty() { "" } else { "\n" };
+            block.push_str(&format!("{gap}{}", redirect_site(&name, user)));
         }
     }
 
@@ -299,20 +322,76 @@ impl Served {
     }
 }
 
-/// The site with the "no such route" page, or `None` if Routes and others have taken all its names.
-/// `route` is the Route on the Zone's own name, if one is served. `left_to_others` says which names
-/// the page must not have, because of the user's sites.
-fn zone_block(
+/// What a block of the file is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Route,
+    Zone,
+    Redirect,
+}
+
+/// The addresses of the sites of the file, as far as they decide where a redirect is missing.
+#[derive(Default)]
+struct Names<'a> {
+    /// Of the plain HTTP sites, the wildcard addresses without their `*.`.
+    plain_wildcards: BTreeSet<String>,
+    /// The names served over HTTPS, each with whose site it is.
+    secure: Vec<(&'a Hostname, String)>,
+}
+
+impl<'a> Names<'a> {
+    fn add(&mut self, owner: &'a Hostname, tls: TlsMode, address: String) {
+        match tls {
+            TlsMode::Internal => self.secure.push((owner, address)),
+            TlsMode::HttpOnly => {
+                if let Some(below) = address.strip_prefix("*.") {
+                    self.plain_wildcards.insert(below.to_owned());
+                }
+            }
+        }
+    }
+
+    /// The HTTPS names that a plain HTTP wildcard of the file also matches. Caddy adds no redirect
+    /// for those, so plain HTTP would get what the wildcard serves.
+    fn shadowed(self) -> impl Iterator<Item = (&'a Hostname, String)> {
+        let Self {
+            plain_wildcards,
+            secure,
+        } = self;
+        secure.into_iter().filter(move |(_, name)| {
+            let parent = name.split_once('.').map(|(_, parent)| parent);
+            !name.starts_with("*.") && parent.is_some_and(|p| plain_wildcards.contains(p))
+        })
+    }
+}
+
+/// The redirect from plain HTTP that Caddy would add by itself for `name`.
+fn redirect_site(name: &str, user: &UserSites) -> String {
+    let port = match user.https_port() {
+        443 => String::new(),
+        port => format!(":{port}"),
+    };
+    format!(
+        "# Redirect {name}\n\
+         http://{name} {{\n\
+         {ACCESS_RULE}\
+         \tredir https://{{host}}{port}{{uri}} 308\n\
+         }}\n"
+    )
+}
+
+/// The names of the "no such route" page, none if Routes and others have taken them all. `route`
+/// is the Route on the Zone's own name, if one is served. `left_to_others` says which names the
+/// page must not have, because of the user's sites.
+fn zone_addresses(
     zone: &Hostname,
-    tls: TlsMode,
     route: Option<&Route>,
     zones: &BTreeMap<Hostname, TlsMode>,
-    user: &UserSites,
     left_to_others: impl Fn(&String) -> bool,
-) -> Option<String> {
+) -> Vec<String> {
     // Caddy would refuse the whole file.
     if zone.check_idna().is_err() {
-        return None;
+        return Vec::new();
     }
     let mut addresses = Vec::new();
     if route.is_none() && zone.as_str() != PROOF_HOST {
@@ -325,7 +404,7 @@ fn zone_block(
         addresses.push(format!("*.{zone}"));
     }
     addresses.retain(|address| !left_to_others(address));
-    (!addresses.is_empty()).then(|| page_site(zone, tls, &addresses, user))
+    addresses
 }
 
 /// The Reserved Hosts of `zone` that its page can stand in for. One that is a Zone itself has that

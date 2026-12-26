@@ -51,7 +51,7 @@ The message starts with the subsystem and the artifact, such as `[dnsmasq: /etc/
 | **systemd** | **a stand-in** (`systemd.rs`) that starts, stops, reloads, and enables the three services |
 | A Milestone 1 host | `bootstrap` of this version while Caddy is not installed, with the version of its record set back to 1. The programs of Milestone 1 do not run |
 
-The stand-in reads no unit file. What it runs follows the units: for Caddy `caddy validate` before the start, `caddy run`, and `caddy reload --force`, and `sd_notify` for readiness. These were written from what is known about the unit of Arch, not read from an installed package. The stand-in keeps systemd's default limit of 5 starts in 10 seconds for every service, and applies no sandbox. The unit of Caddy on Arch differs in both: an archived copy of it has `StartLimitBurst=10`, `StartLimitIntervalSec=14400`, `ProtectSystem=strict`, and `MemoryDenyWriteExecute`. The stand-in lets the daemon's user only reload and restart dnsmasq and Caddy, as the polkit rule does.
+The stand-in reads no unit file. What it runs follows the units: for Caddy `caddy validate` before the start, `caddy run`, and `caddy reload --force`, and `sd_notify` for readiness. These were written from what is known about the unit of Arch, not read from an installed package. The stand-in keeps systemd's default limit of 5 starts in 10 seconds, except for Caddy, which has the 10 starts in 4 hours of the unit of Arch (`StartLimitBurst=10`, `StartLimitIntervalSec=14400`), and it applies no sandbox. An archived copy of that unit also has `ProtectSystem=strict` and `MemoryDenyWriteExecute`. The stand-in lets the daemon's user only reload and restart dnsmasq and Caddy, as the polkit rule does.
 
 So the suite does **not** test:
 
@@ -60,7 +60,7 @@ So the suite does **not** test:
 - A request from a public address, and public certificates of a user's own sites: a test has no network.
 - Arch's versions of Caddy and dnsmasq.
 
-The acceptance checklists, for [Milestone 1](../../../../docs/acceptance/milestone-1.md) and [Milestone 2](../../../../docs/acceptance/milestone-2.md), cover a real host with the real systemd.
+The acceptance checklists of [Milestone 1](../../../../docs/acceptance/milestone-1.md) and [Milestone 2](../../../../docs/acceptance/milestone-2.md) cover a real host with the real systemd.
 
 ## Add a test
 

@@ -72,6 +72,8 @@ pub enum RouteState {
 /// How a run of the proxy ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastRun {
+    /// Counts the runs of the proxy that finished since the daemon started.
+    pub number: u64,
     /// The revision of the Desired State that the run was for.
     pub revision: u64,
     /// `None` if it succeeded, whether or not it left Routes out.
@@ -194,8 +196,21 @@ impl RouteBook {
         self.finish_run(revision, Some(error.clone()), left.stopped);
     }
 
+    /// How many runs have finished.
+    pub(super) fn runs(&self) -> u64 {
+        self.last_run.as_ref().map_or(0, |run| run.number)
+    }
+
+    /// Whether the last attempt to apply the stored Route of `hostname` failed.
+    pub(super) fn is_failed(&self, hostname: &Hostname) -> bool {
+        let failed = self.failed.get(hostname);
+        failed.is_some_and(|(tried, _)| self.stored.get(hostname) == Some(tried))
+    }
+
     fn finish_run(&mut self, revision: u64, error: Option<DaemonError>, stopped: bool) {
+        let number = self.runs() + 1;
         self.last_run = Some(LastRun {
+            number,
             revision,
             error,
             stopped,

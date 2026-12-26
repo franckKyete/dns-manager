@@ -4,11 +4,13 @@
 use std::collections::BTreeSet;
 
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use super::{Input, Reconciler, ReconcilerHandle, stopped};
 use crate::domain::hostname::Hostname;
 use crate::domain::route::Route;
 use crate::error::Result;
+use crate::events::SubsystemId;
 use crate::registry::{self, Caller, Context, Request};
 use crate::state::State;
 use crate::time::Timestamp;
@@ -34,6 +36,9 @@ pub struct Mutated {
     pub port: Option<u16>,
     /// The stored Route of `hostname`. `None` after it was unregistered.
     pub route: Option<Route>,
+    /// Set if the request asked again for a Route that had failed: only what a run of the proxy
+    /// with a higher [`number`](crate::reconcile::LastRun::number) than this finds counts.
+    pub after_run: Option<u64>,
 }
 
 impl ReconcilerHandle {
@@ -91,14 +96,27 @@ impl Reconciler {
         };
         let outcome = registry::apply(&self.state, &context, request)?;
         let changed = outcome.state.is_some();
+        let mut after_run = None;
         if let Some(state) = outcome.state {
+            // Before the change, so that the run it asks for knows.
+            if request.is_about_what_is_served() {
+                self.lanes.requested_by_user();
+            }
             self.change(state).await?;
         } else if self.unsaved {
             // Nothing is acknowledged before it is saved, and the file may be behind.
             self.accept(self.state.clone()).await?;
             self.publish_desired();
         }
+        // What made it fail may be gone, and only a run can tell (ADR-0011).
+        if let (false, Request::Register(_), Some(name)) = (changed, request, &outcome.hostname)
+            && self.routes.is_failed(name)
+        {
+            let running = self.lanes.request_again(SubsystemId::Proxy, Instant::now());
+            after_run = Some(self.routes.runs() + u64::from(running));
+        }
         Ok(Mutated {
+            after_run,
             revision: self.state.revision,
             changed,
             route: outcome

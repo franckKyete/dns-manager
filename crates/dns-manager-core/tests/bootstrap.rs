@@ -949,6 +949,25 @@ async fn both_services_are_prepared_and_teardown_undoes_what_was_done_to_each() 
 }
 
 #[tokio::test]
+async fn a_directory_of_caddy_that_the_daemon_may_not_enter_is_pointed_out() {
+    let mut fixture = both_running();
+    let dir = fixture.path("etc/caddy");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+    // The fixture's daemon user owns everything here, so it is made a stranger.
+    let user = fixture.host.service_user.as_mut().unwrap();
+    (user.uid, user.gid) = (user.uid + 1, user.gid + 1);
+    let plan = fixture.plan().await;
+    let note = plan.notes.join("\n");
+    assert!(
+        note.contains("may not enter /etc/caddy (mode 0750)"),
+        "{note}"
+    );
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o751)).unwrap();
+    assert_eq!(fixture.plan().await.notes, [""; 0]);
+}
+
+#[tokio::test]
 async fn a_running_caddy_is_only_ever_reloaded() {
     let fixture = both_running();
     let before = fixture.tree();
@@ -1191,7 +1210,9 @@ async fn a_linked_caddyfile_is_not_edited() {
     let before = fixture.tree();
     let error = fixture.bootstrap().await.unwrap_err();
     assert!(error.message.contains("symbolic link"), "{error}");
-    assert!(error.hint.unwrap().contains(IMPORT_LINE));
+    let hint = error.hint.unwrap();
+    assert!(hint.contains(IMPORT_LINE));
+    assert!(hint.contains("put braces around that site first"), "{hint}");
     assert_eq!(fixture.tree(), before);
 
     // The advice in the hint works.

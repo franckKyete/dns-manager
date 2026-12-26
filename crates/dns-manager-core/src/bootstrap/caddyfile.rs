@@ -19,6 +19,10 @@ use crate::error::{DaemonError, ErrorCode, Result};
 use crate::proxy::adapt::{AdaptError, IMPORT_LINE};
 use crate::proxy::collisions::UserSites;
 
+/// What whoever adds the line by hand has to see to first: nothing checks it then.
+pub(super) const BRACE_FIRST: &str =
+    "if it holds a single site without braces, put braces around that site first";
+
 /// The top-level name `invalid` is reserved, so no real site can have this one.
 const SAMPLE_HOST: &str = "dns-manager-check.invalid";
 
@@ -73,7 +77,8 @@ pub(super) async fn check(host: &Host, before: &[u8]) -> Result<()> {
                     &format!("{caddyfile} is unchanged: {rejected}, with or without the new line"),
                     &format!(
                         "see why with `sudo caddy adapt --config {caddyfile}` and repair it, or, \
-                         if only caddy.service can read it, add this line yourself: {IMPORT_LINE}"
+                         if only caddy.service can read it, add this line yourself: {IMPORT_LINE} \
+                         ({BRACE_FIRST})"
                     ),
                 ));
             }

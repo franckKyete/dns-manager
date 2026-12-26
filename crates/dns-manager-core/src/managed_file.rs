@@ -189,6 +189,12 @@ impl DropInFiles {
             io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => result.with_hint(format!(
                 "run `dns-manager bootstrap` as root to create {dir} for the daemon"
             )),
+            // The sandbox of the unit does not let the daemon write there.
+            io::ErrorKind::ReadOnlyFilesystem => result.with_hint(format!(
+                "the unit of the daemon is older than the daemon: install the current \
+                 `dns-manager.service`, which may write to {dir}, then run \
+                 `sudo systemctl daemon-reload` and `sudo systemctl restart dns-manager`"
+            )),
             _ => result,
         }
     }

@@ -69,7 +69,8 @@ async fn register(
         };
         let routes = match limit {
             Some(limit) => {
-                let outcome = wait_until_served(&api, &hostname, &route, limit).await;
+                let after = mutated.after_run;
+                let outcome = wait_until_served(&api, &hostname, &route, after, limit).await;
                 log_outcome(cred, &hostname, &outcome);
                 // What showed it served, not what a later change made of it.
                 outcome?
@@ -253,10 +254,16 @@ async fn wait_until_served(
     api: &Api,
     hostname: &Hostname,
     route: &Route,
+    after_run: Option<u64>,
     limit: Duration,
 ) -> Result<Arc<Routes>> {
     let mut model = api.reconciler.routes();
     let served = waiting::until(&mut model, limit, |routes: &Arc<Routes>| {
+        // What failed before the request says nothing about what the request asked for again.
+        let last_run = routes.last_run.as_ref().map(|run| run.number);
+        if after_run.is_some_and(|after| last_run.is_none_or(|number| number <= after)) {
+            return None;
+        }
         let served = served(routes, hostname, route)?;
         Some(served.map(|()| routes.clone()))
     });
