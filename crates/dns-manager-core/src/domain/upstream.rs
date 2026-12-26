@@ -15,6 +15,8 @@ use super::hostname::MAX_LABEL;
 
 /// The longest name DNS can carry.
 const MAX_NAME: usize = 253;
+/// Those of 65535.
+const MAX_PORT_DIGITS: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Upstream {
@@ -165,7 +167,10 @@ impl FromStr for HostHeader {
             _ => (value, None),
         };
         let port_is_valid = port.is_none_or(|port| {
-            port.bytes().all(|byte| byte.is_ascii_digit())
+            // Parsing alone would take any number of leading zeros, and the header would be as
+            // long as a caller likes.
+            port.len() <= MAX_PORT_DIGITS
+                && port.bytes().all(|byte| byte.is_ascii_digit())
                 && port.parse::<u16>().is_ok_and(|port| port != 0)
         });
         let bare_ipv6 = !host.starts_with('[') && host.contains(':');
@@ -266,6 +271,15 @@ mod tests {
                 Err(InvalidUpstreamHost),
                 "{text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_port_of_a_host_header_cannot_be_padded() {
+        assert!("a.test:00080".parse::<HostHeader>().is_ok());
+        for port in ["000080".to_owned(), format!("{}80", "0".repeat(60_000))] {
+            let header = format!("a.test:{port}");
+            assert_eq!(header.parse::<HostHeader>(), Err(InvalidHostHeader));
         }
     }
 

@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -202,6 +203,22 @@ struct Host {
     adapt: Arc<FakeAdapt>,
     server: Arc<Mutex<Server>>,
     proxy: Arc<ProxyManager>,
+    address: SocketAddr,
+    /// The time of the bound on starts, in seconds.
+    now: Arc<AtomicI64>,
+}
+
+fn proxy_manager(
+    paths: &Paths,
+    caddy: &Arc<Caddy>,
+    adapt: &Arc<FakeAdapt>,
+    proof: SocketAddr,
+    now: &Arc<AtomicI64>,
+) -> Arc<ProxyManager> {
+    let now = now.clone();
+    let proof = Proof::with_server(proof, Duration::from_millis(500));
+    let proxy = ProxyManager::new(paths.clone(), caddy.clone(), adapt.clone(), proof);
+    Arc::new(proxy.with_clock(Arc::new(move || now.load(Ordering::Relaxed))))
 }
 
 impl Host {
@@ -224,13 +241,9 @@ impl Host {
             sabotage: Mutex::default(),
         });
         let adapt = Arc::new(FakeAdapt::default());
-        let proof = Proof::with_server(proof_server(server.clone()), Duration::from_millis(500));
-        let proxy = Arc::new(ProxyManager::new(
-            paths.clone(),
-            caddy.clone(),
-            adapt.clone(),
-            proof,
-        ));
+        let address = proof_server(server.clone());
+        let now = Arc::new(AtomicI64::new(1_000_000));
+        let proxy = proxy_manager(&paths, &caddy, &adapt, address, &now);
         Self {
             _root: root,
             files: DropInFiles::caddy(&paths),
@@ -239,7 +252,39 @@ impl Host {
             adapt,
             server,
             proxy,
+            now,
+            address,
         }
+    }
+
+    /// As a restart of the daemon does: nothing is left but what is on disk.
+    fn restart_daemon(&mut self) {
+        self.proxy = proxy_manager(
+            &self.paths,
+            &self.caddy,
+            &self.adapt,
+            self.address,
+            &self.now,
+        );
+    }
+
+    fn pass(&self, seconds: i64) {
+        self.now.fetch_add(seconds, Ordering::Relaxed);
+    }
+
+    /// Caddy stops, and does not start again until [`repair`](Self::repair).
+    async fn break_caddy(&self) {
+        self.caddy.units.stop(units::CADDY).await.unwrap();
+        self.fail_reloads(1000);
+    }
+
+    /// How often Caddy was told to reload or start, which for a stopped one is a start.
+    fn starts(&self) -> usize {
+        let actions = self.caddy.units.actions();
+        actions
+            .iter()
+            .filter(|(action, _)| *action == RELOAD.0)
+            .count()
     }
 
     async fn run(&self, port: Option<u16>) -> std::result::Result<Applied, Failure> {
@@ -279,6 +324,118 @@ async fn a_change_is_reloaded_and_proven() {
 #[tokio::test]
 async fn a_stopped_caddy_is_started_by_the_next_run() {
     let host = Host::new();
+    host.run(Some(3000)).await.unwrap();
+    host.caddy.units.stop(units::CADDY).await.unwrap();
+
+    assert!(host.run(Some(3000)).await.unwrap().changed);
+    let state = host.caddy.units.unit_state(units::CADDY).await.unwrap();
+    assert!(state.is_active());
+}
+
+const HOUR: i64 = 60 * 60;
+
+/// systemd counts every start, and refuses the unit once they are used up.
+#[tokio::test]
+async fn a_start_that_failed_is_not_repeated_while_nothing_changed() {
+    let mut host = Host::new();
+    host.run(Some(3000)).await.unwrap();
+    host.break_caddy().await;
+    let before = host.starts();
+
+    let failure = host.run(Some(3000)).await.unwrap_err();
+    // The rollback does not start it a second time.
+    assert_eq!(host.starts(), before + 1);
+    assert!(failure.error.hint.unwrap().contains("reset-failed caddy"));
+
+    // Audits and retries, before and after a restart of the daemon.
+    for _ in 0..20 {
+        host.pass(60);
+        let failure = host.run(Some(3000)).await.unwrap_err();
+        let message = &failure.error.message;
+        assert!(message.contains("not started again"), "{message}");
+        assert!(message.contains("the unit failed"), "{message}");
+        assert!(failure.error.hint.unwrap().contains("reset-failed caddy"));
+    }
+    host.restart_daemon();
+    host.run(Some(3000)).await.unwrap_err();
+    assert_eq!(host.starts(), before + 1);
+
+    // A change of the Caddyfile, or of the Caddy file, gets one more.
+    let caddyfile = format!("# repaired?\n{IMPORT_LINE}\n");
+    fs::write(host.paths.host("/etc/caddy/Caddyfile"), caddyfile).unwrap();
+    for _ in 0..3 {
+        host.run(Some(3000)).await.unwrap_err();
+    }
+    assert_eq!(host.starts(), before + 2);
+    for _ in 0..3 {
+        host.run(Some(3001)).await.unwrap_err();
+    }
+    assert_eq!(host.starts(), before + 3);
+
+    // So does a long wait.
+    host.pass(HOUR);
+    for _ in 0..3 {
+        host.run(Some(3001)).await.unwrap_err();
+    }
+    assert_eq!(host.starts(), before + 4);
+}
+
+#[tokio::test]
+async fn a_user_who_asks_gets_a_start_but_not_more_than_systemd_allows() {
+    let mut host = Host::new();
+    host.break_caddy().await;
+    host.run(Some(3000)).await.unwrap_err();
+    assert_eq!(host.starts(), 1);
+
+    for _ in 0..30 {
+        host.proxy.requested_by_user();
+        host.run(Some(3000)).await.unwrap_err();
+        // What was asked for holds for one run.
+        host.run(Some(3000)).await.unwrap_err();
+        host.restart_daemon();
+    }
+    assert_eq!(host.starts(), 6);
+    let failure = host.run(Some(3001)).await.unwrap_err();
+    let message = &failure.error.message;
+    assert!(message.contains("6 times"), "{message}");
+
+    host.pass(4 * HOUR);
+    host.run(Some(3001)).await.unwrap_err();
+    assert_eq!(host.starts(), 7);
+}
+
+#[tokio::test]
+async fn a_day_of_audits_stays_within_the_limit_of_arch() {
+    let host = Host::new();
+    host.break_caddy().await;
+    let mut started = Vec::new();
+    for minute in 0..24 * 60 {
+        let before = host.starts();
+        host.run(Some(3000)).await.unwrap_err();
+        if host.starts() > before {
+            started.push(minute);
+        }
+        host.pass(60);
+    }
+    assert_eq!(started.len(), 24);
+    // Arch allows 10 within 4 hours.
+    for first in &started {
+        let within = started
+            .iter()
+            .filter(|at| (*first..first + 240).contains(*at));
+        assert!(within.count() <= 4, "{started:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_caddy_that_was_seen_to_run_is_started_again_at_once() {
+    let host = Host::new();
+    host.run(Some(3000)).await.unwrap();
+    host.caddy.units.stop(units::CADDY).await.unwrap();
+    host.fail_reloads(1);
+    host.run(Some(3000)).await.unwrap_err();
+    // The administrator started it, and later stopped it.
+    host.caddy.units.start(units::CADDY).await.unwrap();
     host.run(Some(3000)).await.unwrap();
     host.caddy.units.stop(units::CADDY).await.unwrap();
 

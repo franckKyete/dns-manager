@@ -515,6 +515,7 @@ impl Reconciler {
             self.set_unreadable(None);
         }
         self.capture();
+        self.lanes.requested_by_user();
         self.request_runs();
         Ok(self.state.revision)
     }

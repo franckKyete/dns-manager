@@ -70,6 +70,11 @@ impl UserSites {
         Ok(sites)
     }
 
+    /// Where Caddy serves HTTPS.
+    pub(super) fn https_port(&self) -> u16 {
+        self.https_port
+    }
+
     /// Whether a site of the user has the address `name` in the given TLS mode.
     pub fn serves(&self, name: &str, tls: TlsMode) -> bool {
         let port = match tls {

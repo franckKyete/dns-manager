@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
-/// Local names daemon: manages dnsmasq for development hostnames across address changes.
+/// Local names daemon: manages dnsmasq and Caddy for development hostnames across address changes.
 #[derive(Debug, Parser)]
 #[command(name = "dns-manager", version, arg_required_else_help = true)]
 pub struct Cli {

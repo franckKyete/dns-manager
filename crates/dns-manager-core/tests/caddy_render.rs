@@ -93,6 +93,22 @@ fn golden_cases() -> Vec<(&'static str, DesiredState)> {
     let insecure = |route| with(route, |options| options.insecure_upstream_tls = true);
     vec![
         (
+            "nested-zones",
+            desired(
+                &[
+                    ("plain.test", TlsMode::HttpOnly),
+                    ("safe.plain.test", TlsMode::Internal),
+                    // Below a wildcard Route that is served over plain HTTP only.
+                    ("b.t.plain.test", TlsMode::Internal),
+                ],
+                vec![
+                    ("t.plain.test", wildcard(local(3000))),
+                    ("a.t.plain.test", local(3001)),
+                    ("api.safe.plain.test", local(3002)),
+                ],
+            ),
+        ),
+        (
             "one-route",
             desired(INTERNAL, vec![("api.myapp.test", local(3005))]),
         ),
@@ -528,6 +544,7 @@ fn is_expected(line: &str) -> bool {
         "handle_errors 502 503 504 {",
         "header Content-Type \"text/html; charset=utf-8\"",
         "header_up Host {host}",
+        "redir https://{host}{uri} 308",
     ];
     let line = line.trim_start_matches('\t');
     if FIXED.contains(&line) {
@@ -544,7 +561,7 @@ fn is_expected(line: &str) -> bool {
             .map_or(upstream, |(_, dial)| dial);
         return is_plain(dial);
     }
-    for prefix in ["# Route ", "# Zone ", "header_up Host "] {
+    for prefix in ["# Route ", "# Zone ", "# Redirect ", "header_up Host "] {
         if let Some(value) = line.strip_prefix(prefix) {
             return is_plain(value);
         }
@@ -610,6 +627,33 @@ proptest! {
         for line in file.artifact.contents().lines() {
             prop_assert!(is_expected(line), "{line:?}");
         }
+    }
+
+    /// Lines alone do not show that no value opens or closes a block.
+    #[test]
+    fn there_is_one_top_level_block_for_each_thing_that_is_served(desired in any_desired()) {
+        let file = render(&desired);
+        let contents = file.artifact.contents();
+        let count = |found: fn(&str) -> bool| contents.lines().filter(|line| found(line)).count();
+        let routes = count(|line| line.starts_with("# Route "));
+        let zones = count(|line| line.starts_with("# Zone "));
+        let redirects = count(|line| line.starts_with("# Redirect "));
+        prop_assert_eq!(routes, file.blocks.len());
+        prop_assert!(zones <= desired.zones.len());
+        // One more for the proof page.
+        let blocks = 1 + routes + zones + redirects;
+        let opened = count(|line| !line.starts_with(['\t', '#']) && line.ends_with(" {"));
+        prop_assert_eq!(opened, blocks, "{}", contents);
+        prop_assert_eq!(count(|line| line == "}"), blocks, "{}", contents);
+        let depth = contents.lines().try_fold(0i32, |depth, line| {
+            let depth = match line.trim_start_matches('\t') {
+                "}" => depth - 1,
+                line if !line.starts_with('#') && line.ends_with(" {") => depth + 1,
+                _ => depth,
+            };
+            (depth >= 0).then_some(depth)
+        });
+        prop_assert_eq!(depth, Some(0), "{}", contents);
     }
 
     #[test]

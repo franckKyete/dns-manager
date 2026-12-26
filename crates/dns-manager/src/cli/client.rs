@@ -24,6 +24,16 @@ const CHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Far more than any answer needs. Commands run as root, the daemon does not.
 const MAX_ANSWER: usize = 8 * 1024 * 1024;
 
+/// What a daemon answers to a request it does not have, as one that was not restarted after an
+/// update does.
+const UNKNOWN_PATH: &str = "no such path";
+const OUTDATED_HINT: &str = "the running daemon is older than this command: restart it with \
+                             `sudo systemctl restart dns-manager`";
+
+fn is_unknown_path(error: &DaemonError) -> bool {
+    error.code == ErrorCode::NotFound && error.message == UNKNOWN_PATH
+}
+
 /// An answer of the daemon, which may be a refusal.
 #[derive(Debug)]
 pub struct Reply {
@@ -124,9 +134,11 @@ async fn exchange(
             .await
             .map_err(|error| interrupted(&error))?;
         let body = String::from_utf8_lossy(&body.to_bytes()).into_owned();
-        api::parse::<IgnoredAny>(&body)
-            .map_err(|_| incompatible(&format!("HTTP status {status}")))
-            .map(|_| Reply { body })
+        match api::parse::<IgnoredAny>(&body) {
+            Ok(Err(error)) if is_unknown_path(&error) => Err(error.with_hint(OUTDATED_HINT)),
+            Ok(_) => Ok(Reply { body }),
+            Err(_) => Err(incompatible(&format!("HTTP status {status}"))),
+        }
     };
     let connection = async {
         // Its errors also reach the request.

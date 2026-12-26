@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -62,6 +63,8 @@ struct Proxy {
     on_disk: Vec<&'static str>,
     /// Whether the Caddyfile is broken, so that nothing can be checked.
     broken: bool,
+    /// How many of the next reloads fail, as for a fault that goes away by itself.
+    failing: AtomicUsize,
 }
 
 #[async_trait]
@@ -125,7 +128,9 @@ impl Subsystem for Proxy {
     async fn apply(&self) -> Result<()> {
         let mut open = self.open.subscribe();
         let _ = open.wait_for(|open| *open).await;
-        if self.live.lock().unwrap().contains("bad.") {
+        let fewer = |left: usize| left.checked_sub(1);
+        let failing = self.failing.try_update(SeqCst, SeqCst, fewer).is_ok();
+        if failing || self.live.lock().unwrap().contains("bad.") {
             return Err(DaemonError::new(ErrorCode::ApplyFailed, "Caddy said no"));
         }
         Ok(())
@@ -197,6 +202,7 @@ async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
         good: Mutex::default(),
         on_disk: Vec::new(),
         broken: false,
+        failing: AtomicUsize::new(0),
     });
     let proxy = Arc::new(Proxy {
         id: SubsystemId::Proxy,
@@ -205,6 +211,7 @@ async fn start_over(on_disk: Vec<&'static str>, broken: bool) -> Daemon {
         good: Mutex::new(on_disk.join("\n")),
         on_disk,
         broken,
+        failing: AtomicUsize::new(0),
     });
     let units = Arc::new(FakeUnits::running(&[units::CADDY, units::DNSMASQ]));
     let reconciler = Reconciler::new(Setup {
@@ -386,6 +393,35 @@ async fn a_slow_reload_ends_in_a_timeout_and_no_wait_does_not_wait() {
     // Removing a Route needs a run too, even of one that was never served.
     assert_eq!(still_there.unwrap_err().code, ErrorCode::Timeout);
     daemon.proxy.open.send_replace(true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_path_the_daemon_does_not_have_points_at_an_old_daemon() {
+    let daemon = start().await;
+    let error = get(&daemon, "/v1/nothing-like-this").await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    let hint = error.hint.unwrap();
+    assert!(hint.contains("systemctl restart dns-manager"), "{hint}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn registering_a_failed_route_again_tries_once_more() {
+    let daemon = start().await;
+    // The reload, and the one of the rollback.
+    daemon.proxy.failing.store(2, SeqCst);
+    let failed = register(&daemon, "api.a.test", 3000).await.unwrap_err();
+    assert_stored(&failed, ErrorCode::ApplyFailed, "Caddy said no");
+
+    // Well before the retry of the daemon itself.
+    let route = register(&daemon, "api.a.test", 3000).await.unwrap();
+    assert_eq!(route["applied"], true);
+    assert_eq!(served(&daemon), "api.a.test 3000\n");
+
+    // A fault that stays is reported again, after another run.
+    let failed = register(&daemon, "bad.a.test", 3001).await.unwrap_err();
+    assert_eq!(failed.code, ErrorCode::ApplyFailed);
+    let again = register(&daemon, "bad.a.test", 3001).await.unwrap_err();
+    assert_stored(&again, ErrorCode::ApplyFailed, "Caddy said no");
 }
 
 #[tokio::test(flavor = "multi_thread")]

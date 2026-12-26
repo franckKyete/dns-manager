@@ -3,8 +3,9 @@
 //!
 //! It is not systemd. It reads no unit files, applies no sandboxing, and does not restart what
 //! fails. What it runs for each service follows the unit of that service. It does copy two rules
-//! that the daemon has to live with: a service may start only 5 times in 10 seconds, and a caller
-//! other than root may only do what `packaging/50-dns-manager.rules` allows.
+//! that the daemon has to live with: a service may start only 5 times in 10 seconds, and Caddy 10
+//! times in 4 hours as with the unit of Arch, and a caller other than root may only do what
+//! `packaging/50-dns-manager.rules` allows.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions, Permissions};
@@ -69,6 +70,8 @@ const CADDY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// systemd's `DefaultStartLimitBurst=` and `DefaultStartLimitIntervalSec=`.
 const START_LIMIT: (usize, Duration) = (5, Duration::from_secs(10));
+/// The limit that Arch's unit of Caddy sets for itself.
+const CADDY_START_LIMIT: (usize, Duration) = (10, Duration::from_secs(14400));
 
 type Changes = Vec<(String, String, String)>;
 
@@ -271,7 +274,11 @@ impl Unit {
         let mut journal = self.journal();
         {
             let mut state = self.state.lock().unwrap();
-            let (burst, interval) = START_LIMIT;
+            let (burst, interval) = if self.name == CADDY {
+                CADDY_START_LIMIT
+            } else {
+                START_LIMIT
+            };
             state.recent_starts.retain(|at| at.elapsed() < interval);
             if state.recent_starts.len() == burst {
                 writeln!(journal, "== start request repeated too quickly").unwrap();

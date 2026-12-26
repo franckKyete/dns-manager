@@ -89,6 +89,23 @@ impl Lanes {
         }
     }
 
+    /// Asks the lane of `subsystem` to run for a user who asked, and returns whether a run of it
+    /// is in progress, which then does not count.
+    pub(super) fn request_again(&mut self, subsystem: SubsystemId, now: Instant) -> bool {
+        let lane = self.0.iter_mut().find(|l| l.subsystem.id() == subsystem);
+        let Some(lane) = lane else { return false };
+        lane.subsystem.requested_by_user();
+        lane.schedule.request(now);
+        lane.schedule.is_running()
+    }
+
+    /// Tells every subsystem that the user asked for the runs that follow.
+    pub(super) fn requested_by_user(&self) {
+        for lane in &self.0 {
+            lane.subsystem.requested_by_user();
+        }
+    }
+
     pub(super) fn audit(&mut self, now: Instant) {
         for lane in &mut self.0 {
             lane.schedule.audit(now);

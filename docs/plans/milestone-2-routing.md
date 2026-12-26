@@ -147,6 +147,7 @@ myapp.test, *.myapp.test {
 - **Wildcard Route:** `name, *.name` as the site address.
 - **Under a wildcard site of the user:** a site with an address that the user's `*.<parent>` covers adds `tls force_automate`. Caddy otherwise gets no certificate for that name and relies on the user's, and with a public authority the name did not load at all although `register` reported success (found by the integration suite).
 - **`http-only` Zone:** every address gets `http://`, and there is no `tls` line.
+- **Redirect:** a name served over HTTPS that a `http://*.<parent>` address of the file matches gets a site of its own, `http://<name>`, with the access rule and `redir https://{host}{uri} 308` (ADR-0010). The port is added if the Caddyfile moves `https_port`.
 - **HTTPS Upstream:** `https://` in `reverse_proxy`, plus `transport http { tls_insecure_skip_verify }` for `insecure_upstream_tls`.
 - **`host_header`:** replaces `{host}`.
 - **Zone's own name:** left out of the Zone's site if a Route has it. The same goes for `*.<zone>` and a wildcard Route on the Zone itself.
@@ -177,8 +178,10 @@ The pipeline of Milestone 1 stays. The proxy fills it as follows:
 | `validate` | requires the import line, then stages the file |
 | `swap`, `commit`, `restore` | as for the drop-in |
 | `check_live` | nothing more: Caddy's reload is the check |
-| `apply` | `reload_or_restart("caddy.service")`, which also starts a stopped Caddy |
+| `apply` | `reload_or_restart("caddy.service")`, which also starts a stopped Caddy, within the bound on starts of ADR-0007 §6 |
 | `verify` | the proof page shows the version of the file |
+
+If the reload of a rollback succeeds and the proof page still does not show the previous file, no Route counts as served.
 
 Restoring an empty file has no proof page. Then an active unit after a successful reload is enough.
 
@@ -198,7 +201,7 @@ If the check fails but the baseline passes:
 2. Those that fail are left out, and remembered until their block changes or the daemon restarts.
 3. The rest is checked once more. If it still fails, or step 2 found nothing, the other Routes are checked alone in the same way: a change of the user's Caddyfile can break a Route that did not change, such as a second way to get the certificate of its name. If it still fails after that, the run fails as a whole.
 
-Before step 2, the names of the Zone pages are checked. A user's site on such a name, even on another port, can make Caddy refuse ours ("more than one automation policy"). Each refused name is left off its page, with a warning. Then the file with no Route is checked. If that fails, no Route is to blame, and the run fails.
+Before step 2, the names of the Zone pages are checked. A user's site on such a name, even on another port, can make Caddy refuse ours ("more than one automation policy"). Each refused name is left off its page, with a warning. Names that pass alone and are refused together are added one at a time, and the one that breaks the file is refused. Then the file with no Route is checked. If that fails, no Route is to blame, and the run fails.
 
 A `caddy adapt` that is killed by a signal has not judged the file: no Route is blamed, and on the baseline the run fails.
 
@@ -220,7 +223,7 @@ A `caddy adapt` that is killed by a signal has not judged the file: no Route is 
 2. No bindings are asked for (`unsupported`).
 3. The name is not a Reserved Host (`name-reserved`).
 4. The name is not in the user's Caddyfile, as far as the last baseline knows (`site-conflict`).
-5. The Owner matches, or an override is given and allowed (`name-taken`, `forbidden`).
+5. The Owner matches, or an override is given and allowed (`name-taken`, `forbidden`). For a new name, this also goes for a wildcard Route of another Owner that covers it (ADR-0012 §11), and a user who is no administrator stays within 256 Routes (`forbidden`).
 6. The Upstream is allowed (`upstream-forbidden`).
 7. The port is not reserved by another Owner (`port-conflict`), or one is reserved now (`port-unavailable`).
 
@@ -241,6 +244,8 @@ A `caddy adapt` that is killed by a signal has not judged the file: no Route is 
 | port 80 or 443 on loopback or the Advertised Address, without `host_header` | no | no |
 
 These rules run at registration and again when rendering.
+
+The loop rule goes by loopback and the Advertised Address alone (ADR-0012 §5). Other addresses of this host, such as `docker0`, are not recognised.
 
 ### 6.4 Ports
 
@@ -384,7 +389,7 @@ The integration workflow installs a pinned Caddy and checks its checksum. The st
 7. These open points of the ADRs are settled by measurement on real Arch:
    - A single registration through systemd takes less than 2 seconds (NFR-1).
    - Caddy's attempt to install its certificate authority as the service user only leaves a log message.
-   - A request from a public address is dropped.
+   - A request from a public address is dropped. Try it over HTTPS: Caddy's own redirect from HTTP answers anyone (ADR-0010).
 
 ---
 
