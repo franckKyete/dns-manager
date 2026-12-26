@@ -296,6 +296,21 @@ fn a_name_below_a_plain_http_wildcard_still_redirects_to_https() {
             let target = format!("https://{SAFE}/path?q=1");
             assert!(response.body.ends_with(&target), "[caddy] {response:?}");
         }
+        // The access rule covers this redirect too (ADR-0010).
+        for command in [
+            "ip addr add 203.0.113.1/24 dev lan0",
+            "ip netns exec device ip addr add 203.0.113.2/24 dev eth0",
+        ] {
+            let status = std::process::Command::new("sh")
+                .args(["-c", command])
+                .status()
+                .unwrap();
+            assert!(status.success(), "[network] {command}");
+        }
+        let to_public = format!("{SAFE}:80:203.0.113.1");
+        let response = fetch_with(Machine::Device, &url, &["--resolve", &to_public]);
+        let error = response.expect_err("[caddy] a public address was answered");
+        assert!(error.contains("Empty reply"), "[caddy] {error}");
     });
 }
 

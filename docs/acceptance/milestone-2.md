@@ -327,6 +327,20 @@ dm get clash.myapp.test; here clash.myapp.test
 
 - [ ] The Route is back by itself, and answers from the app.
 
+A name below another user's wildcard Route is not free:
+
+```sh
+dm register w.myapp.test --port 3005 --wildcard
+dm register own.w.myapp.test --port 3005                     # the same Owner: free
+sudo useradd --no-create-home --groups dns-manager m2member
+sudo -u m2member dns-manager register a.w.myapp.test --port 3005; echo "exit $?"              # name-taken, 3
+sudo -u m2member dns-manager register a.w.myapp.test --port 3005 --override; echo "exit $?"   # forbidden, 3
+sudo userdel m2member
+dm unregister own.w.myapp.test; dm unregister w.myapp.test
+```
+
+- [ ] The refusals have the codes of their comments, and name the wildcard Route `w.myapp.test`.
+
 A Zone that goes away only takes its own Routes:
 
 ```sh
@@ -375,37 +389,54 @@ systemctl is-active caddy; here api.myapp.test
 
 ## 14. A stopped Caddy that cannot start
 
-systemd refuses to start a unit that used up its start limit, even after the cause is repaired. The daemon must not use it up. **Known problem:** the build this checklist was written against retries until a limit of 10 starts in 4 hours is used up, after about 3 minutes, and `systemctl start caddy` then fails although the file is repaired. A fix that limits the daemon's failed start attempts is being made separately; record whether your build (step 3) has it. Without it, expect the first two boxes to fail.
+Arch's unit lets systemd start Caddy 10 times in 4 hours, and then refuses you too. So the daemon does not start a Caddy that failed again while neither the Caddyfile nor the Caddy file changed (it tries again after an hour, or when you ask), and starts it at most 6 times in 4 hours (ADR-0007).
+
+The daemon remembers its starts, so this step forgets those of the earlier steps first:
 
 ```sh
 sudo systemctl reset-failed caddy
+sudo systemctl stop dns-manager
+sudo rm -f /var/lib/dns-manager/caddy/starts.json
 sudo cp -a /etc/caddy/Caddyfile ~/m2-acceptance/Caddyfile.good
 sudo systemctl stop caddy
 echo 'this is broken {' | sudo tee -a /etc/caddy/Caddyfile
 MARK=$(date '+%F %T')
+sudo systemctl start dns-manager
 sleep 900
-sudo journalctl -u caddy --since "$MARK" --no-pager | grep -cE 'Starting '
+starts() { sudo journalctl -u caddy --since "$MARK" --no-pager | grep -cE 'Starting '; }
+starts
 sudo journalctl -u caddy --since "$MARK" --no-pager | grep -E 'repeated too quickly|start-limit'
 dm status
 ```
 
-Repair the file, then start Caddy **without** `reset-failed`:
+`Wants=caddy.service` in the daemon's unit makes systemd start Caddy once itself, when the daemon starts.
+
+- [ ] A few starts (at most 3: one by systemd, and one or two by the daemon), and no `start-limit` line.
+- [ ] `status` says that `caddy.service is not started again`, and why, and names `sudo systemctl reset-failed caddy`.
+- [ ] Recorded: the number of starts in 15 minutes: `________`
+
+Asking again and again must not get past the bound:
+
+```sh
+for i in $(seq 1 8); do sudo dns-manager reload; sleep 15; done
+starts
+sudo cat /var/lib/dns-manager/caddy/starts.json; echo
+dm status
+```
+
+- [ ] At most 6 starts by the daemon (the `starts` list in the file), so at most 7 in the journal. `status` says that dns-manager already started it 6 times. Recorded: `________`
+
+Repair the file, then start Caddy. The daemon may not do it itself any more, and systemd must still let you:
 
 ```sh
 sudo cp -a ~/m2-acceptance/Caddyfile.good /etc/caddy/Caddyfile
 sudo systemctl start caddy; echo "exit $?"
-```
-
-- [ ] Fewer than `StartLimitBurst` (step 2) starts, no `start-limit` line, and `status` names Caddy as the problem.
-- [ ] After the repair, `systemctl start caddy` gives `exit 0` without `reset-failed`.
-- [ ] Recorded: the number of starts in 15 minutes: `________`
-
-If it failed, or to go on in any case:
-
-```sh
-sudo systemctl reset-failed caddy; sudo systemctl start caddy
 sleep 75; dm status; here api.myapp.test
 ```
+
+- [ ] `exit 0` **without** `reset-failed`, then `ready`, and the Route answers.
+
+If it failed, run `sudo systemctl reset-failed caddy && sudo systemctl start caddy`, which is what the README and the daemon's hints say.
 
 ## 15. A request from a public address is dropped
 
@@ -415,6 +446,7 @@ Give both machines a temporary address from `203.0.113.0/24`, a range reserved f
 sudo ip address add 203.0.113.1/24 dev "$IFACE"
 dm register plain.myapp.test --port 3005
 sudo dns-manager zone add plain.test --tls http-only; dm register web.plain.test --port 3005
+sudo dns-manager zone add in.plain.test; dm register in.plain.test --port 3005   # HTTPS under plain HTTP
 ```
 
 On the second device, with its interface in place of the name:
@@ -437,20 +469,25 @@ for name in api.myapp.test nothing.myapp.test myapp.test; do
   curl -sS -k -w ' [%{http_code}] from %{local_ip}\n' --resolve $name:443:203.0.113.1 https://$name/
 done
 curl -sS -w ' [%{http_code}] from %{local_ip}\n' --resolve web.plain.test:80:203.0.113.1 http://web.plain.test/
+# The redirect that dns-manager adds itself, under an `http-only` Zone: answered to the LAN, dropped for the public
+curl -si --resolve in.plain.test:80:<address> http://in.plain.test/ | head -3
+curl -sS -w ' [%{http_code}]\n' --resolve in.plain.test:80:203.0.113.1 http://in.plain.test/
 # For the record: the redirect from HTTP to HTTPS
 curl -si --resolve api.myapp.test:80:203.0.113.1 http://api.myapp.test/ | head -3
 ```
 
 - [ ] The control gives `hello from the app [200]`.
 - [ ] Every request to `203.0.113.1` with `https://`, and the one to `web.plain.test`, gives no page: `[000] from 203.0.113.2` with a `curl` error such as `(92) HTTP/2 stream 1 was not closed cleanly` or `(52) Empty reply`. A time out is **not** a pass: it means a firewall, or no route, and the request never reached Caddy.
-- [ ] The last one answers `308 Permanent Redirect`. This is expected: the redirect is Caddy's own, not a generated site, and the access rule does not cover it. It reveals no content, and the request it points to is dropped.
+- [ ] `in.plain.test` answers `308` to the LAN address, and nothing (`[000]`) to `203.0.113.1`.
+- [ ] The last one answers `308 Permanent Redirect`. This is expected: the redirect is Caddy's own, not a generated site, and the access rule does not cover it (ADR-0010). It reveals no content, and the request it points to is dropped.
 
 Remove the addresses, here and on the second device (`ip address del 203.0.113.2/24 dev <interface>`, `ifconfig <interface> -alias 203.0.113.2`, or `netsh interface ipv4 delete address "Wi-Fi" 203.0.113.2`):
 
 ```sh
 sudo ip address del 203.0.113.1/24 dev "$IFACE"
 dm status
-sudo dns-manager zone remove plain.test; dm unregister web.plain.test; dm unregister plain.myapp.test
+sudo dns-manager zone remove in.plain.test; sudo dns-manager zone remove plain.test
+dm unregister in.plain.test; dm unregister web.plain.test; dm unregister plain.myapp.test
 ```
 
 - [ ] `status` still shows your LAN address.
@@ -518,7 +555,7 @@ Set the DNS server of the second device back to automatic. Caddy's own local aut
 
 ## 18. Run B: a host that Milestone 1 prepared
 
-First set Milestone 1 up on the host that step 17 left clean. In the shell of step 1 (paste its second block if it is a new one), from the repository. `59857cc` is the merge of Milestone 1:
+First set Milestone 1 up on the host that step 17 left clean. In the shell of step 1 (paste its second block if it is a new one), from the repository. `59857cc` is the merge of Milestone 1. Install Caddy first, if it is not there:
 
 ```sh
 git worktree add ~/m2-acceptance/m1 59857cc
@@ -537,24 +574,24 @@ dm status; dm status --json | grep -oE '"id":"[0-9a-f-]{36}"'
 
 - [ ] `install_m2` needs the shell function of step 4. `status` of Milestone 1 says `ready`.
 
-Now upgrade, **in this order**: the binary and all packaging files, `systemd-tmpfiles`, `daemon-reload`, `bootstrap`, then restart the daemon. `config.toml` is one of those files, so keep yours, and add your Zones and other changes to the new one:
+Now upgrade, as the [README](../../README.md#upgrade-from-milestone-1) says, and **in this order**: the binary, the unit, and the tmpfiles file; then `systemd-tmpfiles`, `daemon-reload`, `bootstrap`, and restart the daemon. Keep your `config.toml`: installing `packaging/config.toml` over it would remove your Zones. From the repository, not from the `m1` worktree:
 
 ```sh
-sudo cp -a /etc/dns-manager/config.toml ~/m2-acceptance/config.toml.m1
-install_m2                                   # from the repository, not from the m1 worktree
-diff ~/m2-acceptance/config.toml.m1 /etc/dns-manager/config.toml
-sudo systemd-sysusers
-sudo systemd-tmpfiles --create dns-manager.conf
+sudo sha256sum /etc/dns-manager/config.toml > ~/m2-acceptance/config.sha256
+sudo install -Dm755 target/release/dns-manager /usr/bin/dns-manager
+sudo install -Dm644 packaging/dns-manager.service /etc/systemd/system/dns-manager.service
+sudo install -Dm644 packaging/dns-manager.tmpfiles /etc/tmpfiles.d/dns-manager.conf
+sudo systemd-tmpfiles --create
 sudo systemctl daemon-reload
-sudo dns-manager bootstrap --yes
+sudo dns-manager bootstrap
 sudo systemctl restart dns-manager; sleep 5
+sudo sha256sum -c ~/m2-acceptance/config.sha256
 dm status; dm status --json | grep -oE '"id":"[0-9a-f-]{36}"'
 dm doctor; echo "exit $?"
 ```
 
-- [ ] The `diff` shows only new settings, such as `[ports]`, and comments. Your Zone is there.
-- [ ] `bootstrap` adds only Caddy things, and says to restart the daemon.
-- [ ] The same id as before, `status` says `ready` with `proxy applied`, and `doctor` is in order.
+- [ ] `bootstrap` adds only Caddy things, asks before it does, and says to restart the daemon.
+- [ ] `config.toml` is unchanged (`OK`), the id is the same as before, `status` says `ready` with `proxy applied`, and `doctor` is in order.
 
 Start the app of step 6, open the firewall for 80 and 443 (step 5), and:
 
@@ -639,7 +676,7 @@ This host's own name resolution never depended on dns-manager.
 
 ## What was tried before this run
 
-This checklist was written on Ubuntu 24.04, and run in Ubuntu 24.04 containers with systemd 255, dnsmasq 2.90, Caddy 2.11.7, and a release build of commit `48769e6`. **None of it was run on Arch.**
+This checklist was written on Ubuntu 24.04, and run in Ubuntu 24.04 containers with systemd 255, dnsmasq 2.90, Caddy 2.11.7, and a release build of Milestone 2 after its last fixes (`21bcd1e`, with the redirect fix that came with this checklist). **None of it was run on Arch.**
 
 The containers differ from your host:
 
@@ -652,17 +689,17 @@ The sandbox of the daemon applied there: no capabilities, `NoNewPrivs`, a seccom
 
 | Steps | In the container |
 |---|---|
-| 1, 2 | Run without `pacman`. They show the reconstruction, so they say nothing about Arch |
-| 3 | Only `cargo build --release`. The tests and the integration suite were not run for this document |
+| 1, 2 | Run without `pacman`, on an earlier build. They show the reconstruction, so they say nothing about Arch |
+| 3 | Format, both `clippy` commands, the tests, the integration suite (30 passed), and the release build |
 | 4, 5 | Passed, without the firewall commands |
-| 7 | Passed, with `curl` and `nslookup` on the second container. No browser, no phone |
-| 8 | Caddy logged `installing root certificate`, then an error `failed to install root certificate` (`failed to execute sudo: exit status 1`), at each reload, and stayed active. The trust store of Arch was not there to compare |
-| 9 | Passed: 0.36 to 0.39 s. Not a measurement for Arch |
+| 7 | Passed, with `curl` on the host; `curl` and `nslookup` on the second container on an earlier build. No browser, no phone |
+| 8 | On an earlier build: Caddy logged `installing root certificate`, then an error `failed to install root certificate` (`failed to execute sudo: exit status 1`), at each reload, and stayed active. The trust store of Arch was not there to compare |
+| 9 | On an earlier build: 0.36 to 0.39 s (0.36 s for the first Route on the last one). Not a measurement for Arch |
 | 10, 11 | Passed: one reload for ten Routes, every refusal as written |
 | 12, 13 | Passed |
-| 14 | **Failed, as the known problem says:** 10 starts in about 3 minutes, then `Start request repeated too quickly`, also for `systemctl start` after the repair. `reset-failed` then works |
-| 15 | Passed with the temporary addresses on Linux: HTTPS and `http-only` requests dropped, `308` for the redirect. Not tried on macOS or Windows |
-| 16 | Passed, with a restart of the container instead of a reboot |
-| 17 | Passed: files and unit states as before |
-| 18 | Run with a copy of a Milestone 1 build instead of `git worktree` and `cargo build`. The upgrade kept the id, and teardown restored the files. Caddy stayed `active`, as the box says |
+| 14 | Passed: 2 starts in 15 minutes, 7 after eight `reload`s (6 of them by the daemon), and `systemctl start` worked after the repair without `reset-failed` |
+| 15 | Passed with the temporary addresses on Linux: HTTPS, `http-only`, and the redirect of dns-manager dropped, `308` for Caddy's own redirect. Not tried on macOS or Windows |
+| 16 | On an earlier build, passed, with a restart of the container instead of a reboot |
+| 17 | Passed: files and unit states as before. The `cmp` lines were not tried on this build |
+| 18 | Passed with a copy of a Milestone 1 build instead of `git worktree` and `cargo build`, and `bootstrap --yes` for want of a terminal. The id and `config.toml` were kept, and teardown restored the files. Caddy stayed `active`, as the box says |
 | 19, Stop and go back | Not run |

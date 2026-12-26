@@ -545,6 +545,7 @@ fn is_expected(line: &str) -> bool {
         "header Content-Type \"text/html; charset=utf-8\"",
         "header_up Host {host}",
         "redir https://{host}{uri} 308",
+        "route {",
     ];
     let line = line.trim_start_matches('\t');
     if FIXED.contains(&line) {

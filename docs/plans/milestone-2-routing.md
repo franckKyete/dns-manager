@@ -147,7 +147,7 @@ myapp.test, *.myapp.test {
 - **Wildcard Route:** `name, *.name` as the site address.
 - **Under a wildcard site of the user:** a site with an address that the user's `*.<parent>` covers adds `tls force_automate`. Caddy otherwise gets no certificate for that name and relies on the user's, and with a public authority the name did not load at all although `register` reported success (found by the integration suite).
 - **`http-only` Zone:** every address gets `http://`, and there is no `tls` line.
-- **Redirect:** a name served over HTTPS that a `http://*.<parent>` address of the file matches gets a site of its own, `http://<name>`, with the access rule and `redir https://{host}{uri} 308` (ADR-0010). The port is added if the Caddyfile moves `https_port`.
+- **Redirect:** a name served over HTTPS that a `http://*.<parent>` address of the file matches gets a site of its own, `http://<name>`, with the access rule and `redir https://{host}{uri} 308` (ADR-0010), inside `route { }` because Caddy otherwise runs `redir` before `abort`. The port is added if the Caddyfile moves `https_port`.
 - **HTTPS Upstream:** `https://` in `reverse_proxy`, plus `transport http { tls_insecure_skip_verify }` for `insecure_upstream_tls`.
 - **`host_header`:** replaces `{host}`.
 - **Zone's own name:** left out of the Zone's site if a Route has it. The same goes for `*.<zone>` and a wildcard Route on the Zone itself.
