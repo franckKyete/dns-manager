@@ -365,7 +365,8 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The redirect from plain HTTP that Caddy would add by itself for `name`.
+/// The redirect from plain HTTP that Caddy would add by itself for `name`. In a `route`, because
+/// Caddy otherwise runs `redir` before `abort`, and would redirect public clients too.
 fn redirect_site(name: &str, user: &UserSites) -> String {
     let port = match user.https_port() {
         443 => String::new(),
@@ -374,8 +375,11 @@ fn redirect_site(name: &str, user: &UserSites) -> String {
     format!(
         "# Redirect {name}\n\
          http://{name} {{\n\
-         {ACCESS_RULE}\
-         \tredir https://{{host}}{port}{{uri}} 308\n\
+         \troute {{\n\
+         \t\t@public not remote_ip private_ranges\n\
+         \t\tabort @public\n\
+         \t\tredir https://{{host}}{port}{{uri}} 308\n\
+         \t}}\n\
          }}\n"
     )
 }

@@ -3,7 +3,7 @@
 http://dns-manager.invalid {
 	@remote not remote_ip 127.0.0.0/8 ::1
 	abort @remote
-	respond "b229db080fad055fe9751bf39b82e5d814799f742d52d05a5068fa77ee58f03f"
+	respond "9afc4077a01d6e0ed8b4ac0e82b9631120d3d438c55428496f269674ed41332a"
 }
 
 # Route a.t.plain.test
@@ -46,9 +46,11 @@ b.t.plain.test, *.b.t.plain.test {
 
 # Redirect b.t.plain.test
 http://b.t.plain.test {
-	@public not remote_ip private_ranges
-	abort @public
-	redir https://{host}{uri} 308
+	route {
+		@public not remote_ip private_ranges
+		abort @public
+		redir https://{host}{uri} 308
+	}
 }
 
 # Zone plain.test
@@ -70,9 +72,11 @@ safe.plain.test, *.safe.plain.test {
 
 # Redirect safe.plain.test
 http://safe.plain.test {
-	@public not remote_ip private_ranges
-	abort @public
-	redir https://{host}{uri} 308
+	route {
+		@public not remote_ip private_ranges
+		abort @public
+		redir https://{host}{uri} 308
+	}
 }
 
 # Route t.plain.test
