@@ -481,3 +481,17 @@ async fn a_name_under_a_wildcard_site_of_the_user_asks_for_a_certificate_of_its_
         assert!(asked, "{hostname}: {automated}");
     }
 }
+
+/// Each name of the page adapts alone, and only together they clash.
+#[tokio::test]
+async fn names_of_a_zone_page_that_clash_only_together_block_nothing() {
+    let host = host(
+        "myapp.test:8443 {\n\trespond \"mine\"\n}\n\
+         w.myapp.test:8443 {\n\trespond \"mine\"\n}",
+    );
+    let checked = host.render(&desired(THREE)).await;
+    assert_eq!(checked.caddyfile_error, None);
+    assert_eq!(checked.file.refused_pages.len(), 1);
+    assert_eq!(left_out(&checked), []);
+    assert_eq!(served(&checked).len(), 3);
+}

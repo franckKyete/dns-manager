@@ -55,6 +55,11 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether it changes what is served, and not only which ports are reserved.
+    pub fn is_about_what_is_served(&self) -> bool {
+        !matches!(self, Self::AllocatePort { .. } | Self::ReleasePort(_))
+    }
+
     /// Whether the answer depends on which ports something listens on.
     pub fn needs_listening_ports(&self) -> bool {
         match self {

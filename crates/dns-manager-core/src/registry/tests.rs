@@ -935,3 +935,83 @@ fn an_added_zone_stays_addable_after_its_name_became_a_reserved_host() {
     assert!(!add_zone(&mut registry, "ca.new.test", TlsMode::Internal).unwrap());
     assert!(add_zone(&mut registry, "ca.new.test", TlsMode::HttpOnly).unwrap());
 }
+
+#[test]
+fn a_name_under_the_wildcard_route_of_another_owner_needs_an_override() {
+    let mut registry = Registry::new();
+    let wildcard = |hostname: &str| Registration {
+        wildcard: true,
+        ..registration(hostname)
+    };
+    registry.register(ALICE, &wildcard("api.a.test")).unwrap();
+    let covered = registration("tenant.api.a.test");
+    let error = registry.register(BOB, &covered).unwrap_err();
+    assert_eq!(error.code, ErrorCode::NameTaken);
+    assert!(
+        error.message.contains("wildcard Route `api.a.test`"),
+        "{error}"
+    );
+    assert_eq!(
+        registry.refused(BOB, &wildcard("tenant.api.a.test")),
+        ErrorCode::NameTaken
+    );
+    let forced = Registration {
+        override_owner: true,
+        ..covered.clone()
+    };
+    assert_eq!(registry.refused(BOB, &forced), ErrorCode::Forbidden);
+    // Two levels below is not covered.
+    registry
+        .register(BOB, &registration("x.tenant.api.a.test"))
+        .unwrap();
+    registry.register(ALICE, &covered).unwrap();
+    registry
+        .register(
+            ROOT,
+            &Registration {
+                override_owner: true,
+                ..registration("other.api.a.test")
+            },
+        )
+        .unwrap();
+    // Another label of the same user is another Owner, who needs no administrator.
+    let labelled = Registration {
+        label: Some("ci".into()),
+        ..registration("mine.api.a.test")
+    };
+    assert_eq!(registry.refused(ALICE, &labelled), ErrorCode::NameTaken);
+    let labelled = Registration {
+        override_owner: true,
+        ..labelled
+    };
+    registry.register(ALICE, &labelled).unwrap();
+}
+
+#[test]
+fn a_wildcard_route_on_the_name_of_a_zone_yields() {
+    let mut registry = Registry::new();
+    let zone = Registration {
+        wildcard: true,
+        ..registration("a.test")
+    };
+    registry.register(ALICE, &zone).unwrap();
+    registry.register(BOB, &registration("api.a.test")).unwrap();
+}
+
+#[test]
+fn a_user_who_is_no_administrator_holds_at_most_256_routes() {
+    let mut registry = Registry::new();
+    for number in 0..256 {
+        let name = format!("r{number}.a.test");
+        registry.register(ALICE, &registration(&name)).unwrap();
+    }
+    let one_more = registration("more.a.test");
+    assert_eq!(registry.refused(ALICE, &one_more), ErrorCode::Forbidden);
+    // An update, another user, and an administrator are not held back.
+    let update = Registration::new("r0.a.test", upstream("localhost", 4000));
+    registry.register(ALICE, &update).unwrap();
+    registry.register(BOB, &one_more).unwrap();
+    registry
+        .register(ADMIN_ALICE, &registration("admin.a.test"))
+        .unwrap();
+}

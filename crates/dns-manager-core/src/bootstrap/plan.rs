@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
+use super::caddyfile::BRACE_FIRST;
 use super::dnsmasq_conf::{INCLUDE_LINE, with_line};
 use super::inspect::{ConfFile, Inspection};
 use super::manifest::Record;
@@ -255,6 +256,18 @@ impl Plan {
     ) -> Result<()> {
         let admin = &host.admin;
         self.ensure_dir(host, Target::CaddyDir, admin, DIR_MODE, false)?;
+        // Left as the administrator has it, but the daemon has to get in.
+        if let Some(found) = metadata(host, Target::CaddyDir)?
+            && found.is_dir()
+            && !may_enter(&found, service_user)
+        {
+            let dir = Target::CaddyDir;
+            self.notes.push(format!(
+                "The user `{SERVICE_USER}` may not enter {dir} (mode {:04o}), so Routes will not \
+                 be served: run `sudo chmod o+x {dir}`.",
+                found.mode() & 0o7777
+            ));
+        }
         self.ensure_dir(host, Target::CaddyManagedDir, service_user, DIR_MODE, true)?;
         match &inspection.caddyfile {
             Ok(caddyfile) => {
@@ -270,9 +283,13 @@ impl Plan {
 
     fn append_line(&mut self, path: Target, line: &'static str, file: &ConfFile) {
         if file.is_link {
+            let first = match path {
+                Target::Caddyfile => format!("; {BRACE_FIRST}"),
+                _ => String::new(),
+            };
             self.blockers.push(blocker(
                 &format!("{path} is a symbolic link, and those are not edited"),
-                &format!("add this line to the file it points to: {line}"),
+                &format!("add this line to the file it points to: {line}{first}"),
             ));
         }
         self.changes.push(Change::AppendLine {
@@ -385,6 +402,18 @@ impl Plan {
             self.changes.push(Change::ReloadUnit { unit });
         }
     }
+}
+
+/// Going by the mode alone: the daemon's user is in no group that would matter.
+fn may_enter(dir: &fs::Metadata, user: &Account) -> bool {
+    let bit = if dir.uid() == user.uid {
+        0o100
+    } else if dir.gid() == user.gid {
+        0o010
+    } else {
+        0o001
+    };
+    dir.mode() & bit != 0
 }
 
 fn metadata(host: &Host, path: Target) -> Result<Option<fs::Metadata>> {

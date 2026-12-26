@@ -159,7 +159,8 @@ pub(super) fn check_unit(found: &mut Findings, facts: &Facts, pending: bool) {
         (_, "failed") => found.fail(
             format!("{unit} has failed"),
             format!(
-                "see `journalctl -u {unit}`, fix the cause, and run `sudo systemctl restart {unit}`"
+                "see `journalctl -u {unit}`, fix the cause, and run `sudo systemctl restart {unit}`; if systemd refuses to start it, run \
+                 `sudo systemctl reset-failed {unit}` first"
             ),
         ),
         (_, active) => found.fail(

@@ -9,6 +9,7 @@ FR-12 says that registration returns once the Route is applied and verified, or 
 1. **Refused.** Invalid input and conflicts (`name-taken`, `name-reserved`, `site-conflict`, and the like) are reported before anything is stored.
 2. **Success.** `register` returns once Caddy serves this version of the Route, by default within 10 seconds. Whether the app answers does not matter.
 3. **Late failure.** If applying fails or takes too long, the command fails with `apply-failed` or `timeout`, and says that the Route is stored. The daemon keeps trying until the Route works or is unregistered. After a failed update the new version stays the desired one, and after a rollback Caddy serves the old one until the new one works.
+   Registering a `failed` Route again unchanged saves nothing, but asks for another run of the proxy and answers with what that run finds, since what made it fail may be gone.
 4. **State.** `applied` tells whether Caddy serves the stored version of the Route. `state` is separate from it:
    - `pending`: the health is not known. Every Route that has not failed reports this in Milestone 2.
    - `failed`: the Route was left out, or the last attempt to apply it failed. The error is reported with it.

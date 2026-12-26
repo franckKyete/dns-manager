@@ -16,6 +16,8 @@ ADR-0007 fixes how Caddy configuration is applied, but not its content. The spec
 8. **Global options.** Bootstrap adds only the import line. Global options must come first in the Caddyfile, so the imported file cannot hold any, and the daemon does without them.
 9. **Open WebSockets.** Every Route sets `stream_close_delay 1h`. Without it, each reload closes the WebSocket connections of all Routes, so registering one Route would interrupt live reload in every other app.
 
+10. **Redirects under a plain HTTP wildcard.** Caddy adds no redirect to HTTPS for a name that a plain HTTP site of the file also matches, such as the name of an `internal` Zone one level below an `http-only` Zone. The daemon adds that redirect itself, as a site `http://<name>` with status 308.
+
 ## Considered Options
 
 - **Serving `internal` Zones over HTTP too:** avoids certificate warnings for now, but apps behave differently per scheme, and Milestone 5 would change it again.
@@ -27,6 +29,7 @@ ADR-0007 fixes how Caddy configuration is applied, but not its content. The spec
 
 - After a Route is changed or removed, WebSocket connections that are already open can reach the old Upstream for up to an hour.
 - This narrows FR-5 and moves the `internal` and `http-only` modes of FR-39 to Milestone 2.
+- The redirects from HTTP to HTTPS that Caddy adds by itself are not covered by the access rule: a public client gets the 308, and is dropped only on the HTTPS request that follows. That the rule drops a request therefore has to be tried over HTTPS. The redirects of §10 are covered.
 - Clients in `100.64.0.0/10`, such as those on Tailscale, are dropped. Other devices on the same local network are not.
 - Caddy may try to install its certificate authority into the system trust store at start. The service user should lack the rights for that. The implementation has to confirm that this only leaves a log message.
 - Redirects, wildcard depth, precedence, both pages, the `Host` header, and open WebSockets were tried with Caddy 2.11.7. The access rule was only tried with a simulated range, not from a public address.

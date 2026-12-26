@@ -138,6 +138,10 @@ pub trait Subsystem: Send + Sync {
         None
     }
 
+    /// The user asked for something that the next run has to try, even if the subsystem would
+    /// hold back by itself.
+    fn requested_by_user(&self) {}
+
     /// Equal states give equal artifacts.
     async fn render(&self, desired: &DesiredState) -> Result<Rendered>;
 
@@ -292,13 +296,15 @@ pub async fn run(
         Ok(()) => Ok(applied(true)),
         Err(error) => {
             let failed = applied_it.then_some(&artifact);
-            let rollback = match roll_back(subsystem, failed, in_doubt).await {
+            // Set if the service took the last known good artifact, and does not serve it.
+            let mut lost = false;
+            let rollback = match roll_back(subsystem, failed, in_doubt, &mut lost).await {
                 Ok(()) => Rollback::Done,
                 Err(error) => Rollback::Failed(Box::new(error)),
             };
             Err(Failure {
                 error,
-                unserved: unserved && rollback != Rollback::Done,
+                unserved: lost || unserved && rollback != Rollback::Done,
                 rollback,
                 left_out: Box::new(left_out),
             })
@@ -320,6 +326,7 @@ async fn roll_back(
     subsystem: &dyn Subsystem,
     failed: Option<&Artifact>,
     in_doubt: bool,
+    lost: &mut bool,
 ) -> Result<()> {
     let previous = subsystem.restore().await?;
     if failed == Some(&previous) {
@@ -333,7 +340,11 @@ async fn roll_back(
         // A service that still runs is better than one that cannot start with its configuration.
         subsystem.check_live().await?;
         subsystem.apply().await?;
-        subsystem.verify(&previous).await?;
+        // A reload that fails leaves the service with what it had. One that succeeds does not.
+        subsystem
+            .verify(&previous)
+            .await
+            .inspect_err(|_| *lost = true)?;
     }
     subsystem.commit(&previous).await
 }
@@ -513,6 +524,25 @@ mod tests {
             assert_eq!(failure.error, error(first));
             assert_eq!(failure.rollback, Rollback::Failed(Box::new(error(failing))));
         }
+    }
+
+    /// The reload of the rollback succeeded, so the service left what it served before, and then
+    /// does not serve the last known good artifact either.
+    #[tokio::test]
+    async fn a_rollback_that_is_not_served_leaves_nothing_known_to_be_served() {
+        for (failing, unserved) in [
+            (["apply", "verify old"], true),
+            (["verify new", "verify old"], true),
+            (["verify new", "check_live"], false),
+        ] {
+            let (result, _) = Fake::new(&failing).run().await;
+            assert_eq!(result.unwrap_err().unserved, unserved, "{failing:?}");
+        }
+        // A reload that fails leaves the service as it was.
+        let mut fake = Fake::new(&["apply", "apply"]);
+        fake.proven = true;
+        let (result, _) = fake.run().await;
+        assert!(!result.unwrap_err().unserved);
     }
 
     /// The service may use an artifact from an earlier run, so putting the file back is not enough.

@@ -13,6 +13,9 @@ use crate::ids::RouteId;
 use crate::state::State;
 
 const MAX_LABEL_CHARACTERS: usize = 64;
+/// How many Routes a user who is no administrator can hold, so that none makes the list of all of
+/// them too long to be read.
+const MAX_ROUTES_PER_USER: usize = 256;
 
 /// The checks run in the order of the implementation plan, §6.1, so that a request with several
 /// faults always gets the same answer.
@@ -52,7 +55,35 @@ pub(super) fn register(
             && route.owner.label == label
     });
     if let (Some(route), None) = (existing, own) {
-        check_override(context, request, &hostname, route)?;
+        check_override(context, request, "is registered by", &hostname, route)?;
+    }
+    if existing.is_none() {
+        // A name that a wildcard Route of another Owner covers is as good as taken. One on a
+        // Zone's own name yields, or its Owner would hold the whole Zone.
+        let cover = hostname.as_str().split_once('.').and_then(|(_, parent)| {
+            let parent: Hostname = parent.parse().ok()?;
+            let route = state.routes.get(&parent)?;
+            let other = route.owner_node != state.node.id
+                || route.owner.uid != caller.uid
+                || route.owner.label != label;
+            let covers = route.options.wildcard && !zones.contains_key(&parent);
+            (covers && other).then_some((parent, route))
+        });
+        if let Some((parent, route)) = cover {
+            let how = format!("is covered by the wildcard Route `{parent}` of");
+            check_override(context, request, &how, &hostname, route)?;
+        }
+    }
+    if own.is_none() && !caller.admin {
+        let held = state.routes.values();
+        let held = held.filter(|route| route.owner.uid == caller.uid).count();
+        // An override of another label of the same user adds none.
+        let replaced = existing.is_some_and(|route| route.owner.uid == caller.uid);
+        if held >= MAX_ROUTES_PER_USER && !replaced {
+            let message = format!("you hold {MAX_ROUTES_PER_USER} Routes, which is the most");
+            return Err(DaemonError::new(ErrorCode::Forbidden, message)
+                .with_hint("unregister one, or register it as an administrator"));
+        }
     }
 
     let mut new_upstream = request.upstream.clone();
@@ -254,6 +285,7 @@ pub(super) fn owner_label(label: Option<&str>) -> Result<&str> {
 fn check_override(
     context: &Context<'_>,
     request: &Registration,
+    how: &str,
     hostname: &Hostname,
     route: &Route,
 ) -> Result<()> {
@@ -264,7 +296,7 @@ fn check_override(
         } else {
             format!("uid {}", route.owner.uid)
         };
-        let message = format!("`{hostname}` is registered by {owner}");
+        let message = format!("`{hostname}` {how} {owner}");
         return Err(DaemonError::new(ErrorCode::NameTaken, message)
             .with_hint("pass `--override` to take it over, or choose another name"));
     }
