@@ -60,7 +60,7 @@ So the suite does **not** test:
 - A request from a public address, and public certificates of a user's own sites: a test has no network.
 - Arch's versions of Caddy and dnsmasq.
 
-The [acceptance checklist](../../../../docs/acceptance/milestone-1.md) covers a real host with the real systemd.
+The acceptance checklists, for [Milestone 1](../../../../docs/acceptance/milestone-1.md) and [Milestone 2](../../../../docs/acceptance/milestone-2.md), cover a real host with the real systemd.
 
 ## Add a test
 
