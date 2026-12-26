@@ -37,6 +37,19 @@ echo "$IFACE $ADDR"
 dm() { sudo -u "$USER" dns-manager "$@"; }
 # A request to a name of this host, from this host.
 here() { curl -sk --resolve "$1:443:$ADDR" "https://$1/" -w ' [%{http_code}]\n'; }
+# Install on a host that does not have dns-manager yet (steps 4 and 18). From the repository.
+install_m2() {
+  if [ -e /etc/dns-manager/config.toml ]; then
+    echo 'STOP: /etc/dns-manager/config.toml exists. Do not go on: uninstall or back up first.'; return 1
+  fi
+  sudo install -Dm755 target/release/dns-manager /usr/bin/dns-manager
+  sudo install -Dm644 packaging/dns-manager.service /etc/systemd/system/dns-manager.service
+  sudo install -Dm644 packaging/dns-manager.conf /etc/sysusers.d/dns-manager.conf
+  sudo install -Dm644 packaging/dns-manager.tmpfiles /etc/tmpfiles.d/dns-manager.conf
+  sudo install -Dm644 packaging/50-dns-manager.rules /usr/share/polkit-1/rules.d/50-dns-manager.rules
+  sudo install -Dm644 packaging/config.toml /etc/dns-manager/config.toml
+  printf '\n[[zones]]\nname = "myapp.test"\n' | sudo tee -a /etc/dns-manager/config.toml
+}
 snapshot() {
   # Without autosave.json, which Caddy writes itself at each reload.
   sudo find /etc/dnsmasq.conf /etc/dnsmasq.d /etc/caddy ! -name autosave.json -printf '%p %M %u:%g %l\n' | sort
@@ -55,10 +68,10 @@ systemctl is-active dnsmasq caddy; systemctl is-enabled dnsmasq caddy
 grep -n '^[[:space:]]*import' /etc/caddy/Caddyfile
 ```
 
-- [ ] `not installed`, and `/var/lib/dns-manager` does not exist.
+- [ ] `not installed`, and `/var/lib/dns-manager` does not exist. **If either is there, stop here:** this run is for a clean host, and step 17 deletes `/etc/dns-manager` and `/var/lib/dns-manager`.
 - [ ] The interface and address are those of your LAN. If the LAN address is on a bridge such as `br0`, set `include_interfaces = ["br0"]` in step 4.
 - [ ] Ports 80 and 443 are free or held by `caddy`. Port 53 is as in step 1 of the [Milestone 1 checklist](milestone-1.md): free, `systemd-resolve` on `127.0.0.53`/`54`, or the dnsmasq of `dnsmasq.service`.
-- [ ] The Caddyfile has `import /etc/caddy/conf.d/*`, **with the absolute path**. Steps 11 and 12 put sites there. If the line is missing, add it now. A relative import cannot be checked by dns-manager (ADR-0007): record that, and make it absolute for this run.
+- [ ] The Caddyfile has `import /etc/caddy/conf.d/*`, **with the absolute path**. Steps 11 and 12 put sites there. If the line is missing, copy the file first (`sudo cp -a /etc/caddy/Caddyfile ~/m2-acceptance/Caddyfile.original`), add the line now, and put the copy back after the last run. A relative import cannot be checked by dns-manager (ADR-0007): record that, and make it absolute for this run.
 
 ## 2. Look at Arch's Caddy unit
 
@@ -78,8 +91,10 @@ Without `--force`, Caddy skips a reload of an unchanged configuration. That is f
 Back up:
 
 ```sh
-sudo cp -a /etc/dnsmasq.conf ~/m2-acceptance/dnsmasq.conf.backup
-sudo cp -a /etc/caddy ~/m2-acceptance/caddy.backup
+# Never over an earlier backup.
+[ -e ~/m2-acceptance/dnsmasq.conf.backup ] || sudo cp -a /etc/dnsmasq.conf ~/m2-acceptance/dnsmasq.conf.backup
+[ -e ~/m2-acceptance/caddy.backup ] || sudo cp -a /etc/caddy ~/m2-acceptance/caddy.backup
+[ -d /etc/dnsmasq.d ] && touch ~/m2-acceptance/had-dnsmasq.d
 sudo grep -vE '^\s*(#|$)' /etc/dnsmasq.conf
 sudo caddy adapt --config /etc/caddy/Caddyfile > /dev/null; echo "exit $?"
 ls -l /etc/ca-certificates/trust-source/anchors/ > ~/m2-acceptance/anchors.before
@@ -108,15 +123,6 @@ cargo build --release --locked
 ## 4. Install
 
 ```sh
-install_m2() {   # from the repository
-  sudo install -Dm755 target/release/dns-manager /usr/bin/dns-manager
-  sudo install -Dm644 packaging/dns-manager.service /etc/systemd/system/dns-manager.service
-  sudo install -Dm644 packaging/dns-manager.conf /etc/sysusers.d/dns-manager.conf
-  sudo install -Dm644 packaging/dns-manager.tmpfiles /etc/tmpfiles.d/dns-manager.conf
-  sudo install -Dm644 packaging/50-dns-manager.rules /usr/share/polkit-1/rules.d/50-dns-manager.rules
-  sudo install -Dm644 packaging/config.toml /etc/dns-manager/config.toml
-  printf '\n[[zones]]\nname = "myapp.test"\n' | sudo tee -a /etc/dns-manager/config.toml
-}
 install_m2
 sudo systemd-sysusers
 sudo systemd-tmpfiles --create dns-manager.conf
@@ -144,15 +150,24 @@ systemctl is-active dnsmasq caddy; systemctl is-enabled dnsmasq caddy
 - [ ] The first run ends with `Nothing was changed.`, the last says that there is nothing to change.
 - [ ] Both units are `active` and `enabled`.
 
-If this host has a firewall, other devices need ports 53, 80, and 443. Use the lines for yours. Step 17 undoes them:
+If this host has a firewall, other devices need ports 53, 80, and 443. **First record what is already allowed** (`sudo ufw status`, `sudo firewall-cmd --list-services`, or `sudo iptables -S INPUT`). Add only what is missing, and in step 17 remove only what you added. Paste the block of **your** firewall only.
+
+ufw:
 
 ```sh
-# ufw
 sudo ufw allow in on "$IFACE" to any port 53
 sudo ufw allow in on "$IFACE" to any port 80,443 proto tcp
-# firewalld, until the next reload
+```
+
+firewalld, until the next reload:
+
+```sh
 sudo firewall-cmd --add-service=dns --add-service=http --add-service=https
-# own iptables rules, until reboot
+```
+
+Your own iptables rules, until a reboot:
+
+```sh
 for rule in "udp 53" "tcp 53" "tcp 80" "tcp 443"; do
   sudo iptables -I INPUT -i "$IFACE" -p ${rule% *} --dport ${rule#* } -j ACCEPT
 done
@@ -355,6 +370,8 @@ dm unregister x.second.test
 
 ## 12. A failed apply keeps the previous configuration (exit criterion 4)
 
+This step and step 14 can affect your own Caddy sites.
+
 A mistake of yours that `caddy adapt` accepts and Caddy's reload refuses:
 
 ```sh
@@ -389,7 +406,9 @@ systemctl is-active caddy; here api.myapp.test
 
 ## 14. A stopped Caddy that cannot start
 
-Arch's unit lets systemd start Caddy 10 times in 4 hours, and then refuses you too. So the daemon does not start a Caddy that failed again while neither the Caddyfile nor the Caddy file changed (it tries again after an hour, or when you ask), and starts it at most 6 times in 4 hours (ADR-0007).
+**Caddy is down for 15 minutes or more in this step, with your own sites.**
+
+Arch's unit is expected to let systemd start Caddy 10 times in 4 hours (step 2 records it), and then to refuse you too. So the daemon does not start a Caddy that failed again while neither the Caddyfile nor the Caddy file changed (it tries again after an hour, or when you ask), and starts it at most 6 times in 4 hours (ADR-0007).
 
 The daemon remembers its starts, so this step forgets those of the earlier steps first:
 
@@ -438,6 +457,8 @@ sleep 75; dm status; here api.myapp.test
 
 If it failed, run `sudo systemctl reset-failed caddy && sudo systemctl start caddy`, which is what the README and the daemon's hints say.
 
+When Caddy runs again, remove the copy: `rm -f ~/m2-acceptance/Caddyfile.good`.
+
 ## 15. A request from a public address is dropped
 
 Give both machines a temporary address from `203.0.113.0/24`, a range reserved for documentation that counts as public. On this host:
@@ -457,7 +478,7 @@ sudo ifconfig <interface> alias 203.0.113.2 255.255.255.0                # macOS
 netsh interface ipv4 add address "Wi-Fi" 203.0.113.2 255.255.255.0       # Windows, as administrator
 ```
 
-On Windows, `netsh` may refuse while the adapter uses DHCP: run `netsh interface ipv4 set interface "Wi-Fi" dhcpstaticipcoexistence=enabled` first, and use `curl.exe`, one line per name instead of the `for` loop. A phone cannot do this.
+On Windows, `netsh` may refuse while the adapter uses DHCP: run `netsh interface ipv4 set interface "Wi-Fi" dhcpstaticipcoexistence=enabled` first (and `...=disabled` after you removed the address), and use `curl.exe`, one line per name instead of the `for` loop. A phone cannot do this.
 
 Then on the second device. Because the target is in the same range as the new address, it sends from `203.0.113.2`, and `-w` prints the address it really used:
 
@@ -532,7 +553,7 @@ uninstall_m2() {
     /usr/share/polkit-1/rules.d/50-dns-manager.rules
   sudo rm -r /etc/dns-manager /var/lib/dns-manager /run/dns-manager
   sudo rmdir /etc/dnsmasq.d/dns-manager /etc/caddy/dns-manager
-  sudo rmdir --ignore-fail-on-non-empty /etc/dnsmasq.d
+  [ -e ~/m2-acceptance/had-dnsmasq.d ] || sudo rmdir --ignore-fail-on-non-empty /etc/dnsmasq.d
   sudo systemctl daemon-reload
   sudo gpasswd --delete "$USER" dns-manager
   sudo userdel dns-manager
@@ -540,12 +561,24 @@ uninstall_m2() {
 uninstall_m2
 ```
 
-Some of these may say that something is already gone. Undo the firewall rules of step 5:
+Some of these may say that something is already gone. Undo the firewall rules of step 5: **only those that you added**, with the block of your firewall.
+
+ufw:
 
 ```sh
 sudo ufw delete allow in on "$IFACE" to any port 53
 sudo ufw delete allow in on "$IFACE" to any port 80,443 proto tcp
+```
+
+firewalld (name only the services that you added):
+
+```sh
 sudo firewall-cmd --remove-service=dns --remove-service=http --remove-service=https
+```
+
+iptables:
+
+```sh
 for rule in "udp 53" "tcp 53" "tcp 80" "tcp 443"; do
   sudo iptables -D INPUT -i "$IFACE" -p ${rule% *} --dport ${rule#* } -j ACCEPT
 done
@@ -572,7 +605,7 @@ dm status; dm status --json | grep -oE '"id":"[0-9a-f-]{36}"'
 
 (The `mkdir` only makes the two snapshots comparable: Milestone 2's files create that directory.)
 
-- [ ] `install_m2` needs the shell function of step 4. `status` of Milestone 1 says `ready`.
+- [ ] `status` of Milestone 1 says `ready`.
 
 Now upgrade, as the [README](../../README.md#upgrade-from-milestone-1) says, and **in this order**: the binary, the unit, and the tmpfiles file; then `systemd-tmpfiles`, `daemon-reload`, `bootstrap`, and restart the daemon. Keep your `config.toml`: installing `packaging/config.toml` over it would remove your Zones. From the repository, not from the `m1` worktree:
 
@@ -593,7 +626,7 @@ dm doctor; echo "exit $?"
 - [ ] `bootstrap` adds only Caddy things, asks before it does, and says to restart the daemon.
 - [ ] `config.toml` is unchanged (`OK`), the id is the same as before, `status` says `ready` with `proxy applied`, and `doctor` is in order.
 
-Start the app of step 6, open the firewall for 80 and 443 (step 5), and:
+Start the app of step 6, open the firewall for 53, 80, and 443 (step 5), and:
 
 ```sh
 dm register api.myapp.test --port 3005; here api.myapp.test
@@ -670,7 +703,7 @@ sudo systemctl restart dnsmasq            # or `disable --now`, if you did not u
 sudo systemctl restart caddy              # or `disable --now`, if you did not use it before
 ```
 
-Then step 17 from `uninstall_m2` on (it may say that something is already gone), and the second device: remove its address and DNS server setting.
+**In either case**, then do step 17 from `uninstall_m2` on (it may say that something is already gone), and the second device: remove its address and DNS server setting.
 
 This host's own name resolution never depended on dns-manager.
 
