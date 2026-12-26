@@ -26,12 +26,12 @@ Good to know:
 - Every site of dns-manager drops requests from public addresses. Caddy's own redirect from HTTP to HTTPS still answers them; only the HTTPS request that follows is dropped.
 - An Upstream on port 80 or 443 of this host needs `--host-header`. Only loopback and the advertised address count as this host, so do not point a Route back at Caddy through another address, such as that of `docker0`.
 - A wildcard Route (`--wildcard`) covers the names one level below it, and others need `--override` to register one of them. On a Zone's own name it yields to them.
-- A Caddy that does not start is not started over and over, since systemd soon refuses it for 4 hours. After repairing the cause, run `sudo systemctl reset-failed caddy && sudo systemctl start caddy`, or `sudo dns-manager reload`.
+- A Caddy that does not start is not started over and over, since systemd soon refuses it for 4 hours. After repairing the cause, run `sudo systemctl reset-failed caddy && sudo systemctl start caddy`. `sudo dns-manager reload` also makes dns-manager try once, unless it has already started Caddy 6 times in 4 hours.
 
 ## Upgrade from Milestone 1
 
 1. Install Caddy, if Routes are wanted.
-2. Install the new binary and files, from a checkout after `cargo build --release --locked`. Add the `[ports]` part of `packaging/config.toml` to your configuration only if you want to change the ports.
+2. Install the new binary and files, from a checkout after `cargo build --release --locked`. Keep your `/etc/dns-manager/config.toml`: do not install `packaging/config.toml` over it, which would remove your Zones. Copy only its `[ports]` part into yours, and only if you want to change the ports.
 
    ```sh
    sudo install -Dm755 target/release/dns-manager /usr/bin/dns-manager

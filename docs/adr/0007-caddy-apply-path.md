@@ -25,10 +25,12 @@ The daemon must apply generated Caddy configuration on a stock Arch install, whe
 
    The daemon never restarts a running Caddy. A restart stops it first, so a mistake in the user's Caddyfile would take every site down. A stopped Caddy is still started, but not over and over. Arch's `caddy.service` sets `StartLimitIntervalSec=14400` and `StartLimitBurst=10` (seen in the unit of the Arch package as quoted in the [Caddy forum, thread 17168](https://caddy.community/t/understanding-accessible-paths-via-systemd-service-on-arch-linux/17168), and in the AUR units), and counts every start, failed ones included. With a broken Caddyfile or a taken port, the retries of §6 used these up within minutes, after which systemd refused the administrator too, for 4 hours, until `systemctl reset-failed caddy`. So:
 
-   - After a start that failed, Caddy is not started again while neither the Caddyfile nor the Caddy file changed. It is tried again after 1 hour, or at once if the user asks for something (`register`, `unregister`, `zone add` or `remove`, `reload`).
-   - A run starts Caddy at most once, so the rollback does not start what just did not.
+   - After a start that failed, Caddy is not started again while neither the Caddyfile nor the Caddy file changed. It is tried again after 1 hour, or at once on `reload`, on registering a failed Route again, and on a `register`, `unregister`, `zone add` or `zone remove` that changes something; other requests do not, and none does past the bound below.
+   - The rollback of a run gets a start of its own if Caddy has not failed to start with the previous files, so that a bad new file does not keep Caddy down. What failed is remembered for each pair of files, and the rollback never tries one of them again, so the retries do not take turns between the two.
    - Whatever the reason, the daemon starts Caddy at most 6 times in 4 hours, which leaves 4 to the boot and the administrator.
    - What was started is kept in `/var/lib/dns-manager/caddy/starts.json`, so that a restart of the daemon does not forget it. Caddy seen to run clears the failure.
+
+   The daemon's unit has `Wants=caddy.service`, so starting or restarting the daemon can make systemd start Caddy too. That start is not counted by the daemon, though systemd counts it.
 
    Only the Caddyfile itself is compared, not the files that it imports: after a repair in one of those, `reload` or the next hour tries again.
 7. **Ownership boundary.** The daemon writes only inside `/etc/caddy/dns-manager/` and its own state directory. `bootstrap` owns the Caddyfile edit. It checks the new file with `caddy adapt` and a sample site before the file goes live, because a Caddyfile that holds a single site without braces only breaks once the first Route is imported. It never runs `caddy validate` as root, which could leave log files behind that Caddy cannot write to. `teardown` removes the line and the directory.

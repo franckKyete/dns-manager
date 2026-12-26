@@ -49,8 +49,8 @@ pub struct ProxyManager {
 #[derive(Debug, Clone, Copy, Default)]
 struct Run {
     asked: bool,
-    /// Whether it was decided to start Caddy or not to. A run does so once: a rollback does not
-    /// start what just did not.
+    /// Whether it was decided to start Caddy or not to. What is decided after that is for the
+    /// rollback.
     decided: bool,
 }
 
@@ -92,20 +92,15 @@ impl ProxyManager {
     /// Starts a Caddy that does not run, unless that would use up what systemd allows.
     async fn start(&self) -> Result<()> {
         let Run { asked, decided } = *self.run();
-        if decided {
-            return Err(DaemonError::new(
-                ErrorCode::ApplyFailed,
-                "caddy.service is not started a second time",
-            ));
-        }
         self.run().decided = true;
         let starts = self.starts.clone();
-        blocking(move || starts.admit(asked)).await?;
+        blocking(move || starts.admit(asked && !decided, decided)).await?;
         let Err(error) = self.units.reload_or_restart(units::CADDY).await else {
             return Ok(());
         };
         let mut error = self.name_caddyfile(error);
         error.hint = Some(match error.hint.take() {
+            Some(hint) if hint.contains("reset-failed") => hint,
             Some(hint) => format!("{hint}; {RESET_HINT}"),
             None => RESET_HINT.into(),
         });

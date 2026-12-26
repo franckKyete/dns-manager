@@ -385,7 +385,8 @@ async fn a_user_who_asks_gets_a_start_but_not_more_than_systemd_allows() {
     let mut host = Host::new();
     host.break_caddy().await;
     host.run(Some(3000)).await.unwrap_err();
-    assert_eq!(host.starts(), 1);
+    // The new file, and the empty one of the rollback.
+    assert_eq!(host.starts(), 2);
 
     for _ in 0..30 {
         host.proxy.requested_by_user();
@@ -398,6 +399,10 @@ async fn a_user_who_asks_gets_a_start_but_not_more_than_systemd_allows() {
     let failure = host.run(Some(3001)).await.unwrap_err();
     let message = &failure.error.message;
     assert!(message.contains("6 times"), "{message}");
+    // Asking the daemon again does not help, so the hint does not say it does.
+    let hint = failure.error.hint.unwrap();
+    assert!(hint.contains("systemctl start caddy"), "{hint}");
+    assert!(!hint.contains("dns-manager reload"), "{hint}");
 
     host.pass(4 * HOUR);
     host.run(Some(3001)).await.unwrap_err();
@@ -417,7 +422,9 @@ async fn a_day_of_audits_stays_within_the_limit_of_arch() {
         }
         host.pass(60);
     }
+    // One an hour, and the rollback of the first run.
     assert_eq!(started.len(), 24);
+    assert_eq!(host.starts(), 25);
     // Arch allows 10 within 4 hours.
     for first in &started {
         let within = started
@@ -442,6 +449,61 @@ async fn a_caddy_that_was_seen_to_run_is_started_again_at_once() {
     assert!(host.run(Some(3000)).await.unwrap().changed);
     let state = host.caddy.units.unit_state(units::CADDY).await.unwrap();
     assert!(state.is_active());
+}
+
+#[tokio::test]
+async fn the_rollback_starts_caddy_with_the_previous_file() {
+    let host = Host::new();
+    host.run(Some(3000)).await.unwrap();
+    let good = host.live();
+    host.caddy.units.stop(units::CADDY).await.unwrap();
+    host.fail_reloads(1);
+    let before = host.starts();
+
+    let failure = host.run(Some(3001)).await.unwrap_err();
+    assert_eq!(failure.rollback, Rollback::Done);
+    assert_eq!(host.starts(), before + 2);
+    let state = host.caddy.units.unit_state(units::CADDY).await.unwrap();
+    assert!(state.is_active());
+    assert_eq!(host.served(), good);
+}
+
+#[tokio::test]
+async fn the_retries_do_not_take_turns_between_the_new_and_the_previous_file() {
+    let mut host = Host::new();
+    host.run(Some(3000)).await.unwrap();
+    host.break_caddy().await;
+    let before = host.starts();
+    host.run(Some(3001)).await.unwrap_err();
+    assert_eq!(host.starts(), before + 2);
+
+    for _ in 0..5 {
+        host.run(Some(3001)).await.unwrap_err();
+        host.restart_daemon();
+    }
+    assert_eq!(host.starts(), before + 2);
+    host.pass(HOUR);
+    for _ in 0..5 {
+        host.run(Some(3001)).await.unwrap_err();
+    }
+    assert_eq!(host.starts(), before + 3);
+}
+
+#[tokio::test]
+async fn a_clock_set_back_does_not_lengthen_the_wait() {
+    let mut host = Host::new();
+    host.break_caddy().await;
+    host.run(Some(3000)).await.unwrap_err();
+    let before = host.starts();
+
+    host.pass(-48 * HOUR);
+    host.run(Some(3000)).await.unwrap_err();
+    assert_eq!(host.starts(), before);
+    // What was moved back is kept, so a restart of the daemon does not begin the wait anew.
+    host.pass(HOUR);
+    host.restart_daemon();
+    host.run(Some(3000)).await.unwrap_err();
+    assert_eq!(host.starts(), before + 1);
 }
 
 #[tokio::test]

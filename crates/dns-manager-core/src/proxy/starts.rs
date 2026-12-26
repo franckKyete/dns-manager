@@ -24,11 +24,19 @@ const WINDOW: i64 = 4 * 60 * 60;
 /// The most starts within [`WINDOW`]. Arch's unit has `StartLimitBurst=10`, so this leaves some
 /// for the boot and for the administrator.
 const MAX_STARTS: usize = 6;
+/// The most sets of files whose failure is remembered.
+const MAX_FAILED: usize = 16;
 /// When a failed start is tried again although nothing changed that is looked at.
 const RETRY_AFTER: i64 = 60 * 60;
 
 pub(super) const RESET_HINT: &str = "if systemd refuses to start it, run \
                                      `sudo systemctl reset-failed caddy` first";
+
+const HELD_HINT: &str = "see `journalctl -u caddy` and repair the cause, then run \
+                         `sudo systemctl reset-failed caddy && sudo systemctl start caddy`; \
+                         `sudo dns-manager reload` makes dns-manager try once";
+const CAPPED_HINT: &str = "see `journalctl -u caddy` and repair the cause, then run \
+                           `sudo systemctl reset-failed caddy && sudo systemctl start caddy`";
 
 /// The time in seconds since 1970.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -38,8 +46,8 @@ pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 struct Record {
     /// When the daemon started Caddy, within the last [`WINDOW`].
     starts: Vec<i64>,
-    /// The last start, until Caddy is seen to run.
-    failed: Option<Failed>,
+    /// The files that Caddy did not start with, the last tried at the end, until it is seen to run.
+    failed: Vec<Failed>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,40 +79,57 @@ impl Starts {
     }
 
     /// Counts a start that is about to happen, or refuses it. `asked` if the user asked for it,
-    /// which tries again although nothing changed. Blocking.
-    pub(super) fn admit(&self, asked: bool) -> Result<(), DaemonError> {
+    /// which tries again although nothing changed. `rollback` if it is the second start of a run,
+    /// which only tries files that have not failed yet: otherwise the retries would take turns
+    /// between the two. Blocking.
+    pub(super) fn admit(&self, asked: bool, rollback: bool) -> Result<(), DaemonError> {
         let files = self.files();
         let now = (self.clock)();
         let mut guard = self.record();
         let record = guard.get_or_insert_with(|| self.load());
-        // A clock that was set back must not make the wait longer.
-        for at in &mut record.starts {
+        // A clock that was set back must not make the waits longer, so what lies ahead is moved
+        // to now, once and for good.
+        let failed_at = record.failed.iter_mut().map(|failed| &mut failed.at);
+        let mut set_back = false;
+        for at in record.starts.iter_mut().chain(failed_at) {
+            set_back |= *at > now;
             *at = (*at).min(now);
+        }
+        if set_back {
+            self.save(record);
         }
         record.starts.retain(|at| now - at < WINDOW);
         if record.starts.len() >= MAX_STARTS {
-            return Err(held(&format!(
-                "dns-manager already started it {MAX_STARTS} times in the last 4 hours, and \
-                 systemd soon refuses more"
-            )));
+            return Err(held(
+                &format!(
+                    "dns-manager already started it {MAX_STARTS} times in the last 4 hours, and \
+                     systemd soon refuses more"
+                ),
+                // Asking the daemon does not help here.
+                CAPPED_HINT,
+            ));
         }
-        if let Some(failed) = &record.failed
-            && !asked
-            && failed.files == files
-            && now - failed.at.min(now) < RETRY_AFTER
+        if let Some(failed) = record.failed.iter().find(|failed| failed.files == files)
+            && (rollback || !asked && now - failed.at < RETRY_AFTER)
         {
-            return Err(held(&format!(
-                "it did not start, and neither {CADDYFILE} nor the Caddy file changed since: {}",
-                failed.error
-            )));
+            return Err(held(
+                &format!(
+                    "it did not start, and neither {CADDYFILE} nor the Caddy file changed since: {}",
+                    failed.error
+                ),
+                HELD_HINT,
+            ));
         }
         record.starts.push(now);
         // Before the start, so that a daemon that dies during it knows of it.
-        record.failed = Some(Failed {
+        record.failed.retain(|failed| failed.files != files);
+        record.failed.push(Failed {
             files,
             at: now,
             error: "no result is known".into(),
         });
+        let excess = record.failed.len().saturating_sub(MAX_FAILED);
+        record.failed.drain(..excess);
         self.save(record);
         Ok(())
     }
@@ -113,7 +138,7 @@ impl Starts {
     pub(super) fn failed(&self, error: &DaemonError) {
         let mut guard = self.record();
         if let Some(record) = guard.as_mut()
-            && let Some(failed) = &mut record.failed
+            && let Some(failed) = record.failed.last_mut()
         {
             failed.error.clone_from(&error.message);
             self.save(record);
@@ -124,7 +149,8 @@ impl Starts {
     pub(super) fn running(&self) {
         let mut guard = self.record();
         let record = guard.get_or_insert_with(|| self.load());
-        if record.failed.take().is_some() {
+        if !record.failed.is_empty() {
+            record.failed.clear();
             self.save(record);
         }
     }
@@ -176,14 +202,10 @@ impl Starts {
     }
 }
 
-fn held(reason: &str) -> DaemonError {
+fn held(reason: &str, hint: &str) -> DaemonError {
     DaemonError::new(
         ErrorCode::ApplyFailed,
         format!("caddy.service is not started again: {reason}"),
     )
-    .with_hint(
-        "see `journalctl -u caddy` and repair the cause, then run \
-         `sudo systemctl reset-failed caddy` and `sudo systemctl start caddy`; \
-         `sudo dns-manager reload` makes dns-manager try once",
-    )
+    .with_hint(hint)
 }
